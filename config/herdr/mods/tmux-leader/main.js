@@ -31,7 +31,7 @@ export default class TmuxLeader extends View {
     run(cmd, args);
   }
 
-  cyclePane() {
+  cyclePane(delta = 1) {
     const f = focused();
     const all = panes();
     const cur = (f?.pane ? all.find(p => p.pane === f.pane) : null) || all.find(p => p.focused);
@@ -40,7 +40,7 @@ export default class TmuxLeader extends View {
     const siblings = all.filter(p => p.tab === cur.tab);
     if (siblings.length <= 1) return;
     const idx = siblings.findIndex(p => p.pane === cur.pane);
-    const next = siblings[(idx + 1) % siblings.length];
+    const next = siblings[(idx + delta + siblings.length) % siblings.length];
     if (next?.pane) run("pane.focus", { pane: next.pane });
   }
 
@@ -65,12 +65,13 @@ export default class TmuxLeader extends View {
       return true;
     }
 
-    // Pane navigation (arrows + hjkl + o)
+    // Pane navigation (arrows + hjkl + Tab / Shift+Tab / o)
     if (kl === "left" || kl === "h") { this.execCmd("pane.go", { direction: "left" }); return true; }
     if (kl === "right" || kl === "l") { this.execCmd("pane.go", { direction: "right" }); return true; }
     if (kl === "up" || kl === "k") { this.execCmd("pane.go", { direction: "up" }); return true; }
     if (kl === "down" || kl === "j") { this.execCmd("pane.go", { direction: "down" }); return true; }
-    if (kl === "o") { this.cyclePane(); return true; }
+    if (kl === "tab" || kl === "backtab" || ks === "shift-tab") { this.cyclePane(mods.shift || kl === "backtab" ? -1 : 1); return true; }
+    if (kl === "o") { this.cyclePane(1); return true; }
 
     // Pane split (% / v = right, " / s = down)
     if (k === "%" || ks === "shift-5" || kl === "v") { this.execCmd("pane.split", { direction: "right" }); return true; }
@@ -83,6 +84,7 @@ export default class TmuxLeader extends View {
     if (k === "}" || ks === "shift-]") { this.execCmd("pane.swap", { direction: "right" }); return true; }
 
     // Tab (tmux Window) operations
+    if (kl === "w") { this.execCmd("mod.open", { name: "tmux-tree" }); return true; }
     if (kl === "c") { this.execCmd("tab.new", {}); return true; }
     if (kl === "n") { this.execCmd("tab.next", {}); return true; }
     if (kl === "p") { this.execCmd("tab.prev", {}); return true; }
@@ -104,9 +106,13 @@ export default class TmuxLeader extends View {
 
   render() {
     const t = theme();
-    const chip = (key, desc) => h_flex().gap(3).items_center().flex_none()
-      .child(div().px(4).py(0).rounded(3).bg(t.raised).border_1().border_color(t.border).text_size(10.5).font_semibold().text_color(t.accent).child(key))
-      .child(div().text_size(10.5).text_color(t.muted).child(desc));
+    const row = (k1, d1, k2, d2) => h_flex().gap(6).items_center().min_w(0)
+      .child(h_flex().flex_1().min_w(0).gap(4).items_center()
+        .child(div().px(4).py(0).rounded(3).bg(t.raised).border_1().border_color(t.border).text_size(9.5).font_semibold().text_color(t.accent).flex_none().child(k1))
+        .child(div().text_size(10).text_color(t.muted).truncate().child(d1)))
+      .when(Boolean(k2), el => el.child(h_flex().w(68).flex_none().gap(4).items_center()
+        .child(div().px(4).py(0).rounded(3).bg(t.raised).border_1().border_color(t.border).text_size(9.5).font_semibold().text_color(t.accent).flex_none().child(k2))
+        .child(div().text_size(10).text_color(t.muted).truncate().child(d2))));
 
     return v_flex()
       .id("tmux-leader")
@@ -115,30 +121,25 @@ export default class TmuxLeader extends View {
         if (this.handleKey(e)) cx.stop_propagation();
       })
       .size_full()
-      .px(12)
+      .px(10)
       .py(8)
-      .gap(6)
+      .gap(5)
       .rounded(8)
       .bg(t.popover)
       .border_1()
       .border_color(t.accent)
       .text_color(t.foreground)
-      .child(h_flex().gap(8).items_center()
-        .child(div().px(5).py(1).rounded(4).bg(t.selected).text_size(10.5).font_semibold().text_color(t.accent).child("Ctrl+B"))
-        .child(chip("←↓↑→/hjkl", "切Pane"))
-        .child(chip("o", "轮切"))
-        .child(chip("%/v", "右分屏"))
-        .child(chip("\"/s", "下分屏"))
-        .child(chip("z", "Zoom"))
-        .child(chip("x", "关Pane")))
-      .child(h_flex().gap(8).items_center()
-        .child(chip("c", "新Tab"))
-        .child(chip("n/p/1-9", "切Tab"))
-        .child(chip(",", "改名"))
-        .child(chip("&", "关Tab"))
-        .child(chip("{/}", "换位"))
-        .child(chip("^B", "透传"))
+      .child(h_flex().gap(6).items_center()
+        .child(div().px(5).py(1).rounded(4).bg(t.selected).text_size(10).font_semibold().text_color(t.accent).child("Ctrl+B"))
+        .child(div().text_size(10.5).font_medium().text_color(t.foreground).child("tmux"))
         .child(div().flex_1())
-        .child(div().text_size(10).text_color(t.dim).child("Esc 取消")));
+        .child(div().text_size(9.5).text_color(t.dim).child("Esc")))
+      .child(div().h(1).bg(t.border))
+      .child(row("hjkl", "切Pane", "Tab", "轮切"))
+      .child(row("% / v", "右分屏", "z", "Zoom"))
+      .child(row("\" / s", "下分屏", "x", "关Pane"))
+      .child(row("c/n/p", "Tab", "1-9", "直达"))
+      .child(row(", / &", "改/关", "{/}", "换位"))
+      .child(row("w", "列表", "^B", "透传"));
   }
 }

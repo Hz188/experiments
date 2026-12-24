@@ -13,7 +13,8 @@ Sanitized backup of custom macOS terminal & remote development workflow configur
   - `mods/sheet-tabs-custom/`: Custom tab bar with low-frequency remote host load pill, automatic agent session title sync, `Jobs` panel toggle, and tab-close confirmation hook.
   - `mods/sheet-pane-space/`: Pane header showing `[machine · Space]` badge, agent session title, live working duration, and last-level directory name for unnamed shell panes.
   - `mods/confirm-close-tab/`: Confirmation dialog for `Cmd+W` and tab close button.
-  - `mods/tmux-leader/`: `Ctrl+B` tmux-style leader overlay (`hjkl`/arrows, `%/v`, `"/s`, `z`, `x`, `c`, `n/p/1-9`, `,`, `&`, `{/}`, `Ctrl+B` pass-through).
+  - `mods/tmux-leader/`: `Ctrl+B` tmux-style leader overlay in bottom-left (`hjkl`/arrows, `Tab` pane cycle, `w` choose-tree, `%/v`, `"/s`, `z`, `x`, `c`, `n/p/1-9`, `,`, `&`, `{/}`, `Ctrl+B` pass-through).
+  - `mods/tmux-tree/`: `Ctrl+B w` tmux `choose-tree` style global Space / Tab / Pane switcher (always expands all spaces, shows agent session titles & last-level folder names).
   - `mods/term-open-menu/`: Pointer-anchored popup menu for opening terminals in right/down pane or new tab.
   - `mods/im-sync/`: Syncs active terminal/agent focus state for Hammerspoon input-method switching.
   - `layouts/main-remote-files.json`, `keys.json`, `settings.json`, `themes/*.json` (6 custom themes).

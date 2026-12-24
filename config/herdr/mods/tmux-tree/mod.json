@@ -1,0 +1,11 @@
+{
+  "place": "none",
+  "title": "tmux choose-tree",
+  "overlay": {
+    "kind": "popup",
+    "at": "top",
+    "offset": 40,
+    "width": 620,
+    "height": 0.72
+  }
+}
