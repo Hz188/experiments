@@ -1,0 +1,10 @@
+{
+  "place": "none",
+  "title": "tmux leader",
+  "overlay": {
+    "kind": "popup",
+    "width": 470,
+    "height": 84,
+    "at": { "x": 300, "y": 44 }
+  }
+}
