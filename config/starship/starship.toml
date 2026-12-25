@@ -4,19 +4,14 @@ command_timeout = 300
 scan_timeout = 20
 
 format = """
-$username$hostname$directory$git_branch$python$cmd_duration$status
+$directory$git_branch$python$cmd_duration$status
 $character"""
 
 [username]
-show_always = true
-style_user = "bold green"
-style_root = "bold green"
-format = "[$user]($style)"
+disabled = true
 
 [hostname]
-ssh_only = false
-style = "bold purple"
-format = "[@](dimmed white)[$hostname]($style) "
+disabled = true
 
 [directory]
 truncation_length = 4
