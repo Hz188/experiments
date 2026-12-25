@@ -576,6 +576,24 @@ export default class JobsRemote extends View {
     });
   }
 
+  openLogInVim(task) {
+    if (!task?.log_path) return;
+    let p = String(task.log_path).replace(/\/+$/, "");
+    const sharePrefix = "/data/shared-alt";
+    const gpfs2Prefix = "/data/shared";
+    if (p === sharePrefix || p.startsWith(sharePrefix + "/")) {
+      p = gpfs2Prefix + p.slice(sharePrefix.length);
+    }
+    const idx = p.lastIndexOf("/");
+    const folder = idx > 0 ? p.slice(0, idx) : "/root";
+    run("terminal.open", {
+      argv: ["vim", "-R", "+$", p],
+      folder,
+      place: "tab",
+      name: `log:t-${task.id}`,
+    });
+  }
+
   insertLogToTerminal(logPath, cx) {
     if (!logPath) return;
     const f = focused();
@@ -920,7 +938,7 @@ export default class JobsRemote extends View {
                 ))
                 .child(div().flex_1().min_w(0))
                 .when(Boolean(task.log_path), e => e.child(
-                  div().id(`job-at-${idx}`).px(5).py(1).rounded(4).bg(t.raised).text_size(10).font_medium().text_color(t.accent).flex_none().cursor_pointer().hover(s => s.bg(t.selected))
+                  div().id(`job-at-${idx}`).px(4).py(1).rounded(4).bg(t.raised).text_size(10).font_medium().text_color(t.accent).flex_none().cursor_pointer().hover(s => s.bg(t.selected))
                     .tooltip("将日志路径 @ 插入到当前会话")
                     .on_click((_e, cx) => {
                       cx.stop_propagation();
@@ -929,15 +947,13 @@ export default class JobsRemote extends View {
                     .child("@")
                 ))
                 .when(Boolean(task.log_path), e => e.child(
-                  div().id(`job-log-${idx}`).px(5).py(1).rounded(4).bg(t.raised).text_size(10).text_color(t.accent).flex_none().cursor_pointer().hover(s => s.bg(t.hover))
-                    .tooltip("在侧边 Files 中查看日志")
+                  div().id(`job-vim-${idx}`).px(4).py(1).rounded(4).bg(t.raised).text_size(10).font_medium().text_color(t.ansi2).flex_none().cursor_pointer().hover(s => s.bg(t.hover))
+                    .tooltip("新开 Tab 用 vim 只读打开完整日志（自动跳至末尾，:q 关闭）")
                     .on_click((_e, cx) => {
                       cx.stop_propagation();
-                      setShared("filesRemote.open", { path: task.log_path, on: this.machine, isDir: false, seq: Date.now() });
-                      run("layout.select", { stack: "panel-body", child: "files" });
-                      run("layout.show", { id: "panel" });
+                      this.openLogInVim(task);
                     })
-                    .child("日志")
+                    .child("Vim")
                 ))
                 .when(Boolean(task.log_path), e => e.child(
                   div().id(`job-idev-${idx}`).px(5).py(1).rounded(4).bg(t.raised).text_size(10).text_color(t.muted).flex_none().cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
@@ -1167,6 +1183,12 @@ export default class JobsRemote extends View {
                 .tooltip("将日志路径 @ 插入到当前会话")
                 .on_click((_e, cx) => this.insertLogToTerminal(selectedTask.log_path, cx))
                 .child("@")
+            ))
+            .when(Boolean(selectedTask.log_path), e => e.child(
+              div().id("job-log-vim").px(5).py(0).rounded(4).cursor_pointer().text_size(10.5).font_medium().text_color(t.ansi2).flex_none().hover(s => s.bg(t.hover))
+                .tooltip("新开 Tab 用 vim 只读打开完整日志（自动跳至末尾，:q 关闭）")
+                .on_click(() => this.openLogInVim(selectedTask))
+                .child("Vim")
             ))
             .when(Boolean(selectedTask.log_path), e => e.child(
               div().id("job-log-idev").px(5).py(0).rounded(4).cursor_pointer().text_size(10.5).text_color(t.muted).flex_none().hover(s => s.bg(t.hover).text_color(t.foreground))

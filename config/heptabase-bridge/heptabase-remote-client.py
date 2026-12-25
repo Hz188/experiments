@@ -3,8 +3,9 @@
 Remote client wrapper for macOS Heptabase CLI over SSH RemoteForward (127.0.0.1:21219).
 - Bypasses http_proxy / https_proxy explicitly so localhost never hits corporate proxy.
 - Authenticates with 600-perm bearer token stored in GPFS tool/agy/.
-- Automatically forwards piped stdin and stages local input files (-f/--content-file,
-  --input, and `file import <path>`) to the macOS bridge.
+- Automatically forwards piped stdin, stages local input files (-f/--content-file,
+  --input, and `file import <path>`), and returns output files/screenshots
+  (-o/--output, --output-dir, or auto-detected PNG/JPG/SVG paths) back to this machine.
 """
 
 import base64
@@ -21,6 +22,7 @@ TOKEN_CANDIDATES = [
     "/data/shared/<USER>/tool/agy/heptabase_bridge.token",
 ]
 MAX_FILE_BYTES = 45 * 1024 * 1024  # 45 MB
+DEFAULT_OUT_DIR = "/tmp/heptabase-bridge-out"
 
 
 def load_token() -> str:
@@ -98,10 +100,91 @@ def stage_file_args(argv):
     return files
 
 
+def detect_output_args(argv):
+    outputs = []
+    is_dir_cmd = "preview-interactive-cards" in argv
+    out_flags = {"-o", "--output", "--output-dir"}
+    eq_prefixes = ("--output=", "--output-dir=")
+
+    def add_out(arg_index, prefix, path_str, force_dir=False):
+        if not path_str or path_str == "-":
+            return
+        expanded = os.path.abspath(os.path.expanduser(path_str))
+        is_dir = force_dir or is_dir_cmd or path_str.endswith("/") or os.path.isdir(expanded)
+        outputs.append({
+            "arg_index": arg_index,
+            "prefix": prefix,
+            "remote_path": expanded,
+            "is_dir": is_dir,
+        })
+
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a in out_flags and i + 1 < len(argv):
+            add_out(i + 1, "", argv[i + 1], force_dir=(a == "--output-dir"))
+            i += 2
+            continue
+        matched_eq = False
+        for pref in eq_prefixes:
+            if a.startswith(pref):
+                add_out(i, pref, a[len(pref):], force_dir=(pref == "--output-dir="))
+                matched_eq = True
+                break
+        if matched_eq:
+            i += 1
+            continue
+        i += 1
+
+    return outputs
+
+
+def materialize_returned_files(returned_files):
+    """Write returned files from macOS bridge to local paths and build path rewrite pairs."""
+    rewrites = []
+    if not returned_files:
+        return rewrites
+    pid = os.getpid()
+    for idx, item in enumerate(returned_files):
+        data_b64 = item.get("data_b64")
+        if not data_b64:
+            continue
+        raw = base64.b64decode(data_b64)
+        remote_path = item.get("remote_path")
+        if remote_path:
+            dst = os.path.abspath(os.path.expanduser(remote_path))
+        else:
+            os.makedirs(DEFAULT_OUT_DIR, exist_ok=True)
+            safe_name = os.path.basename(item.get("name") or f"out_{idx}.bin").replace("\0", "")
+            dst = os.path.join(DEFAULT_OUT_DIR, f"{pid}_{idx}_{safe_name}")
+        parent = os.path.dirname(dst)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(dst, "wb") as f:
+            f.write(raw)
+        for mac_key in (item.get("mac_path"), item.get("mac_realpath")):
+            if mac_key and mac_key != dst:
+                rewrites.append((mac_key, dst))
+    return rewrites
+
+
+def apply_rewrites(raw_bytes: bytes, rewrites) -> bytes:
+    if not raw_bytes or not rewrites:
+        return raw_bytes
+    try:
+        txt = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw_bytes
+    for old, new in rewrites:
+        txt = txt.replace(old, new)
+    return txt.encode("utf-8")
+
+
 def main():
     token = load_token()
     argv = sys.argv[1:]
     staged_files = stage_file_args(argv)
+    requested_outputs = detect_output_args(argv)
 
     stdin_b64 = None
     if not sys.stdin.isatty():
@@ -113,6 +196,7 @@ def main():
         "argv": argv,
         "stdin_b64": stdin_b64,
         "files": staged_files,
+        "outputs": requested_outputs,
     }).encode("utf-8")
 
     # Never send 127.0.0.1 through http_proxy / https_proxy
@@ -142,11 +226,15 @@ def main():
         )
         sys.exit(1)
 
+    rewrites = materialize_returned_files(data.get("returned_files") or [])
+
     if data.get("stdout_b64"):
-        sys.stdout.buffer.write(base64.b64decode(data["stdout_b64"]))
+        out_bytes = apply_rewrites(base64.b64decode(data["stdout_b64"]), rewrites)
+        sys.stdout.buffer.write(out_bytes)
         sys.stdout.buffer.flush()
     if data.get("stderr_b64"):
-        sys.stderr.buffer.write(base64.b64decode(data["stderr_b64"]))
+        err_bytes = apply_rewrites(base64.b64decode(data["stderr_b64"]), rewrites)
+        sys.stderr.buffer.write(err_bytes)
         sys.stderr.buffer.flush()
     sys.exit(int(data.get("code", 1)))
 
