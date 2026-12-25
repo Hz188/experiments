@@ -43,6 +43,70 @@ const LANG = {
 const PER_FOLDER = 500, TOTAL = 5000;
 const IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "webp", "gif", "bmp", "svg"]);
 
+const SEARCH_PATHS_PY = `
+import json, os, sys, time
+
+root = sys.argv[1]
+query = sys.argv[2].strip().lower()
+dirs_only = sys.argv[3] == "1"
+limit = 60
+max_depth = 9
+deadline = time.monotonic() + 2.8
+
+skip_dirs = {
+    ".git", "node_modules", "__pycache__", ".pytest_cache", ".ruff_cache",
+    ".mypy_cache", ".venv", "venv", "dist", ".cache", ".tox", ".eggs",
+}
+tokens = [tok for tok in query.replace("\\\\", "/").split() if tok]
+if not tokens or not os.path.isdir(root):
+    print(json.dumps({"items": [], "truncated": False}))
+    raise SystemExit(0)
+
+root_clean = root.rstrip("/") or "/"
+root_depth = root_clean.count("/")
+matches = []
+truncated = False
+
+for dirpath, dirnames, filenames in os.walk(root_clean, followlinks=False):
+    if time.monotonic() > deadline:
+        truncated = True
+        break
+    depth = dirpath.count("/") - root_depth
+    # Prune noisy dirs & respect max depth
+    dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs and (depth < max_depth))
+    rel_dir = "" if dirpath == root_clean else dirpath[len(root_clean) + 1:]
+
+    for d in dirnames:
+        rel = f"{rel_dir}/{d}" if rel_dir else d
+        low = rel.lower()
+        if all(tok in low for tok in tokens):
+            b_low = d.lower()
+            score = (0 if b_low == tokens[-1] else (1 if tokens[-1] in b_low else 2), depth, len(rel))
+            matches.append((score, {"rel": rel, "name": d, "dir": True}))
+            if len(matches) >= limit * 3:
+                truncated = True
+                break
+    if truncated:
+        break
+
+    if not dirs_only:
+        for fn in filenames:
+            rel = f"{rel_dir}/{fn}" if rel_dir else fn
+            low = rel.lower()
+            if all(tok in low for tok in tokens):
+                b_low = fn.lower()
+                score = (3 if b_low == tokens[-1] else (4 if tokens[-1] in b_low else 5), depth, len(rel))
+                matches.append((score, {"rel": rel, "name": fn, "dir": False}))
+                if len(matches) >= limit * 3:
+                    truncated = True
+                    break
+    if truncated:
+        break
+
+matches.sort(key=lambda x: x[0])
+print(json.dumps({"items": [m[1] for m in matches[:limit]], "truncated": truncated or len(matches) > limit}, ensure_ascii=False))
+`;
+
 const FETCH_IMG_PY = `
 import hashlib, json, os, re, shutil, subprocess, sys, time
 
@@ -200,6 +264,26 @@ export default class FilesRemote extends View {
     this.pathInput.on("focus", (_e, cx) => { this.typingPath = true; cx.notify(); });
     this.pathInput.on("blur", (_e, cx) => { this.typingPath = false; cx.notify(); });
 
+    this.searchText = "";
+    this.searchDirsOnly = false;
+    this.searchResults = [];
+    this.searching = false;
+    this.searchTruncated = false;
+    this.searchSeq = 0;
+    this.searchTimer = null;
+    this.typingSearch = false;
+    this.searchInput = InputState.new({ placeholder: "搜索子目录 / 文件 (如 ppsim plan)" });
+    this.searchInput.on("change", (_e, cx) => {
+      this.searchText = this.searchInput.value();
+      this.scheduleSearch(cx);
+      cx.notify();
+    });
+    this.searchInput.on("submit", (_e, cx) => {
+      if (this.searchResults.length) this.openSearchItem(this.searchResults[0], cx);
+    });
+    this.searchInput.on("focus", (_e, cx) => { this.typingSearch = true; cx.notify(); });
+    this.searchInput.on("blur", (_e, cx) => { this.typingSearch = false; cx.notify(); });
+
     const req = shared("filesRemote.open");
     if (checking()) {
       this.lastOpenSeq = req?.seq ?? 0;
@@ -220,9 +304,85 @@ export default class FilesRemote extends View {
 
   close() {
     this.context?.watch?.pending?.cancel();
+    this.searchTimer?.cancel();
     this.code?.release();
     this.code = null;
     this.pathInput?.release();
+    this.searchInput?.release();
+  }
+
+  clearSearch(cx) {
+    this.searchTimer?.cancel();
+    this.searchSeq++;
+    this.searchText = "";
+    this.searchResults = [];
+    this.searching = false;
+    this.searchTruncated = false;
+    this.searchInput?.set_value("");
+    if (cx) cx.notify();
+  }
+
+  scheduleSearch(cx) {
+    this.searchTimer?.cancel();
+    const q = (this.searchText || "").trim();
+    if (!q) {
+      this.searchSeq++;
+      this.searchResults = [];
+      this.searching = false;
+      this.searchTruncated = false;
+      return;
+    }
+    this.searching = true;
+    this.searchTimer = cx.timer.after(240, cx => this.runSearch(cx));
+  }
+
+  runSearch(cx) {
+    if (checking() || !this.root) return;
+    const q = (this.searchText || "").trim();
+    if (!q) return;
+    const seq = ++this.searchSeq;
+    const root = this.root;
+    const on = this.on;
+    const dirsOnly = this.searchDirsOnly ? "1" : "0";
+    this.searching = true;
+    cx.notify();
+    cx.spawn(async cx => {
+      try {
+        const r = await exec("python3", ["-c", SEARCH_PATHS_PY, root, q, dirsOnly], { on, timeout: 6000 });
+        if (this.searchSeq !== seq) return;
+        if (r.code === 0 && r.stdout) {
+          const parsed = JSON.parse(r.stdout.trim() || "{}");
+          this.searchResults = Array.isArray(parsed.items) ? parsed.items : [];
+          this.searchTruncated = Boolean(parsed.truncated);
+        } else {
+          this.searchResults = [];
+          this.searchTruncated = false;
+        }
+      } catch {
+        if (this.searchSeq === seq) {
+          this.searchResults = [];
+          this.searchTruncated = false;
+        }
+      } finally {
+        if (this.searchSeq === seq) {
+          this.searching = false;
+          cx.notify();
+        }
+      }
+    });
+  }
+
+  openSearchItem(item, cx) {
+    if (!item || !this.root) return;
+    const abs = under(this.root, item.rel);
+    if (item.dir) {
+      this.clearSearch(null);
+      this.selectRoot(abs, this.on, cx);
+    } else {
+      this.linkFile = { path: abs, on: this.on ?? null, line: null, column: null };
+      this.loadPreview(abs, this.on ?? null, null, null, cx);
+      cx.notify();
+    }
   }
 
   effectiveLocation() {
@@ -738,8 +898,10 @@ export default class FilesRemote extends View {
       .when(!bare, el => el.rounded(10).bg(t.background).border_1().border_color(t.border))
       .track_focus(this.handle)
       .on_key_down((e, cx) => {
-        if (e.key === "escape" && this.typingPath) {
+        if (e.key === "escape" && (this.typingPath || this.typingSearch || this.searchText)) {
           this.typingPath = false;
+          this.typingSearch = false;
+          if (this.searchText) this.clearSearch(null);
           this.handle.focus();
           cx.stop_propagation();
           cx.notify();
@@ -837,11 +999,37 @@ export default class FilesRemote extends View {
               .on_click((_e, cx) => {
                 this.dirOverride = null;
                 this.pickerOpen = false;
+                this.clearSearch(null);
                 this.refresh(cx, true);
                 cx.notify();
               })
               .child("↩ 根目录")
           ))
+      ))
+      // Row 3 (when browsing tree): Recursive directory / file search bar
+      .when(!previewing, el => el.child(
+        h_flex().h(28).flex_none().px(8).gap(5).items_center().bg(t.surface).border_b(1).border_color(t.border)
+          .child(div().id("files-search-box").flex_1().min_w(0).h(21).px(6).flex().items_center().rounded(5).bg(t.background)
+            .border_1().border_color(this.typingSearch || this.searchText ? t.accent : t.border).cursor_text()
+            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+            .child(Input.new(this.searchInput).h_full().text_size(11).text_color(t.foreground)))
+          .when(Boolean(this.searchText), e => e.child(
+            div().id("files-search-clear").px(4).py(0).rounded(4).cursor_pointer().text_size(11).text_color(t.dim).flex_none()
+              .hover(s => s.bg(t.hover).text_color(t.foreground))
+              .on_click((_e, cx) => this.clearSearch(cx))
+              .child("×")
+          ))
+          .child(div().id("files-search-dirs").px(5).py(1).rounded(4).cursor_pointer().text_size(10).flex_none()
+            .bg(this.searchDirsOnly ? t.selected : t.raised)
+            .text_color(this.searchDirsOnly ? t.accent : t.dim)
+            .hover(s => s.bg(t.hover).text_color(t.foreground))
+            .tooltip(this.searchDirsOnly ? "当前仅搜索目录（点击搜索全部）" : "当前搜索目录和文件（点击仅搜目录）")
+            .on_click((_e, cx) => {
+              this.searchDirsOnly = !this.searchDirsOnly;
+              if (this.searchText.trim()) this.runSearch(cx);
+              cx.notify();
+            })
+            .child("仅目录"))
       ))
       // Repo / Submodule Picker Drawer
       .when(!previewing && this.pickerOpen, el => el.child(
@@ -933,7 +1121,59 @@ export default class FilesRemote extends View {
               .child("定位目录")
           )
       ))
-      .when(!previewing, el => el.child(v_flex().id("files-tree").flex_1().min_h(0).overflow_y_scrollbar().p(6).children(this.rows("", 0, [], t))
+      .when(!previewing && Boolean(this.searchText.trim()), el => el.child(
+        v_flex().id("files-search-results").flex_1().min_h(0).overflow_y_scrollbar().p(6).gap(2)
+          .when(this.searching && !this.searchResults.length, e => e.child(
+            div().p(8).text_size(11.5).text_color(t.dim).child("正在搜索子目录与文件…")
+          ))
+          .when(!this.searching && !this.searchResults.length, e => e.child(
+            div().p(8).text_size(11.5).text_color(t.dim).child(`未找到匹配「${this.searchText.trim()}」的${this.searchDirsOnly ? "目录" : "目录或文件"}`)
+          ))
+          .children(this.searchResults.map((item, idx) => {
+            const abs = under(this.root, item.rel);
+            const parentRel = item.rel.includes("/") ? item.rel.slice(0, item.rel.lastIndexOf("/")) : "";
+            const rowKey = `srch:${item.rel}`;
+            const isHovered = this.hoveredRow === rowKey;
+            return h_flex().id(`fsrch-${idx}`).min_h(28).px(6).py(3).gap(6).items_center().rounded(6).cursor_pointer().flex_none()
+              .hover(s => s.bg(t.hover))
+              .on_hover((on, cx) => {
+                if (on) {
+                  if (this.hoveredRow !== rowKey) { this.hoveredRow = rowKey; cx.notify(); }
+                } else if (this.hoveredRow === rowKey) {
+                  this.hoveredRow = null; cx.notify();
+                }
+              })
+              .on_click((_e, cx) => this.openSearchItem(item, cx))
+              .child(svg(`mods/files-remote/${item.dir ? "folder" : "file"}.svg`).size(14).flex_none().text_color(item.dir ? t.accent : t.muted))
+              .child(v_flex().flex_1().min_w(0).gap(0)
+                .child(div().truncate().text_size(12).font_medium().text_color(t.foreground).child(item.name))
+                .when(Boolean(parentRel), p => p.child(div().truncate().text_size(10).text_color(t.dim).child(parentRel))))
+              .when(isHovered && item.dir, e => e.child(
+                div().id(`fsrch-term-${idx}`).px(4).py(0).rounded(4).bg(t.raised).text_size(10.5).font_medium().text_color(t.muted).flex_none().cursor_pointer()
+                  .hover(s => s.bg(t.selected).text_color(t.foreground))
+                  .tooltip("在此目录打开终端")
+                  .on_click((_e, cx) => {
+                    cx.stop_propagation();
+                    this.openTermPopup(abs, item.name);
+                  })
+                  .child(">_")
+              ))
+              .when(isHovered, e => e.child(
+                div().id(`fsrch-at-${idx}`).px(5).py(0).rounded(4).bg(t.raised).text_size(11).font_medium().text_color(t.accent).flex_none().cursor_pointer()
+                  .hover(s => s.bg(t.selected))
+                  .tooltip("插入路径到当前会话")
+                  .on_click((_e, cx) => {
+                    cx.stop_propagation();
+                    this.insertPathToTerminal(abs, item.dir, cx);
+                  })
+                  .child("@")
+              ));
+          }))
+          .when(this.searchTruncated, e => e.child(
+            div().px(8).py(4).text_size(10.5).text_color(t.dim).child("结果较多已截断，输入更精确的子路径（如 ppsim/plan）缩小范围")
+          ))
+      ))
+      .when(!previewing && !this.searchText.trim(), el => el.child(v_flex().id("files-tree").flex_1().min_h(0).overflow_y_scrollbar().p(6).children(this.rows("", 0, [], t))
         .when(Boolean(this.error) || !this.entries.get("")?.length, el => el.child(div().p(8).text_size(12).text_color(t.dim).child(this.error || (this.loading ? "Loading files…" : this.root ? "No files" : "No folder"))))
         .when(this.limited, el => el.child(div().p(8).text_size(11).text_color(t.dim).child("File list limited to 500 entries per folder and 5,000 total")))))
       .when(previewing, el => {
