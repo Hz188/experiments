@@ -730,9 +730,9 @@ export default class TrafficRemote extends View {
         div().py(6).text_size(10.5).text_color(t.dim).child("正在读取 agy usage …")
       ))
       .when(groups.length > 0, el => el.child(
-        (this.isDialog ? h_flex().gap(6).items_stretch() : v_flex().gap(5))
+        h_flex().gap(6).items_stretch()
           .children(groups.map((g, gi) =>
-            v_flex().id(`agy-grp-${gi}`).when(this.isDialog, x => x.flex_1().min_w(0)).p(6).gap(4).rounded(6).bg(t.background)
+            v_flex().id(`agy-grp-${gi}`).flex_1().min_w(0).p(6).gap(4).rounded(6).bg(t.background)
               .child(div().text_size(10.5).font_medium().text_color(t.foreground).truncate().child(shortGroupName(g.name)))
               .children((g.buckets ?? []).map((b, bi) => {
                 const frac = Math.max(0, Math.min(1, Number(b.remaining ?? 1)));
@@ -759,30 +759,30 @@ export default class TrafficRemote extends View {
     const q = this.quota;
     const pct = Math.min(100, Math.max(0, (q.used / q.total) * 100));
     const fillCol = pct >= 85 ? t.ansi1 : pct >= 65 ? t.blocked : t.accent;
-    return v_flex().size_full().p(9).gap(6).rounded(8).bg(t.raised).border(1).border_color(t.border).justify_between()
+    return v_flex().size_full().p(9).gap(6).rounded(8).bg(t.raised).border(1).border_color(t.border)
       .child(
-        h_flex().items_center().gap(6)
+        h_flex().items_center().gap(4)
           .child(div().text_size(11).font_semibold().text_color(t.foreground).truncate().child(`套餐 · ${q.name}`))
           .child(div().flex_1())
-          .when(q.rem_days >= 0, el => el.child(div().text_size(9.5).text_color(t.dim).flex_none().child(`剩 ${q.rem_days} 天 (${q.expire_str})`)))
+          .when(q.rem_days >= 0, el => el.child(div().text_size(9.5).text_color(t.dim).flex_none().child(`剩${q.rem_days}天`)))
       )
       .child(
-        v_flex().p(7).gap(6).rounded(6).bg(t.background)
+        v_flex().flex_1().p(6).gap(5).rounded(6).bg(t.background).justify_between()
           .child(
-            h_flex().items_baseline().gap(4)
-              .child(div().text_size(14).font_semibold().text_color(t.foreground).child(fmtBytes(q.used)))
-              .child(div().text_size(10.5).text_color(t.dim).child(`/ ${fmtBytes(q.total, true)}`))
+            h_flex().items_baseline().gap(3)
+              .child(div().text_size(13).font_semibold().text_color(t.foreground).truncate().child(fmtBytes(q.used, true)))
+              .child(div().text_size(10).text_color(t.dim).truncate().child(`/${fmtBytes(q.total, true)}`))
               .child(div().flex_1())
-              .child(div().text_size(11).font_semibold().text_color(fillCol).child(`${pct.toFixed(1)}%`))
+              .child(div().text_size(10.5).font_semibold().text_color(fillCol).flex_none().child(`${pct.toFixed(0)}%`))
           )
           .child(
-            div().w_full().h(6).rounded(3).bg(t.raised)
+            div().w_full().h(5).rounded(3).bg(t.raised)
               .child(div().h_full().rounded(3).bg(fillCol).w(`${Math.max(2, Math.round(pct))}%`))
           )
           .child(
-            h_flex().items_center().gap(8).text_size(10).text_color(t.dim)
-              .child(`↑ 上传 ${fmtBytes(q.upload, true)}`)
-              .child(`↓ 下载 ${fmtBytes(q.download, true)}`)
+            h_flex().items_center().gap(6).text_size(9.5).text_color(t.dim)
+              .child(div().truncate().child(`↑${fmtBytes(q.upload, true)}`))
+              .child(div().truncate().child(`↓${fmtBytes(q.download, true)}`))
           )
       );
   }
@@ -888,10 +888,12 @@ export default class TrafficRemote extends View {
           ))
           // Vertical Bar Chart Card
           .when(days.length > 0, el => el.child(this.renderChart(days, today, selEntry?.day, t)))
-          // Quotas: 1x2 side-by-side (AGY account limits | Proxy subscription quota)
+          // Quotas: 7:3 side-by-side (AGY 1x2 account limits | Proxy subscription quota)
           .when(Boolean(agyUsageCard || quotaCard), el => el.child(
             h_flex().gap(8).items_stretch()
-              .when(Boolean(agyUsageCard), x => x.child(div().flex_1().min_w(0).child(agyUsageCard)))
+              .when(Boolean(agyUsageCard), x => x.child(
+                div().when(Boolean(quotaCard), w => w.w("68%")).when(!quotaCard, w => w.flex_1()).min_w(0).child(agyUsageCard)
+              ))
               .when(Boolean(quotaCard), x => x.child(div().flex_1().min_w(0).child(quotaCard)))
           ))
           // Selected Day Breakdown Card
