@@ -1,5 +1,6 @@
-// On-demand AGY CLI daily proxy traffic monitor (remote-dev / remote host).
-// Combines exact mihomo_bridge.py /proc/<pid>/io logs (实测) with historical transcript token stats (估算).
+// Visual AGY CLI daily traffic dashboard for Herdr sidebar (inspired by Codex Mixin).
+// Features: 2x2 KPI cards, vertical daily bar chart (Traffic / Token / Requests, 7d / 14d / 30d),
+// local Clash Verge proxy quota card, and click-to-inspect per-day Top sessions.
 // Zero background polling when closed.
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
@@ -19,34 +20,87 @@ function targetMachine() {
   return avail?.name ?? null;
 }
 
-function fmtBytes(bytes) {
+function fmtBytes(bytes, compact = false) {
   const b = Number(bytes) || 0;
-  if (b <= 0) return "0 B";
-  if (b < 1024 * 1024) return `${(b / 1024).toFixed(0)} KB`;
-  if (b < 1024 * 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1)} MB`;
-  return `${(b / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  if (b <= 0) return compact ? "0" : "0 B";
+  if (b < 1024 * 1024) return `${(b / 1024).toFixed(0)}${compact ? "K" : " KB"}`;
+  if (b < 1024 * 1024 * 1024) {
+    const m = b / (1024 * 1024);
+    return `${m >= 100 || compact ? m.toFixed(0) : m.toFixed(1)}${compact ? "M" : " MB"}`;
+  }
+  const g = b / (1024 * 1024 * 1024);
+  return `${g >= 100 ? g.toFixed(0) : compact ? g.toFixed(1) : g.toFixed(2)}${compact ? "G" : " GB"}`;
 }
 
-function fmtTokens(n) {
+function fmtTokens(n, compact = false) {
   const v = Number(n) || 0;
-  if (v >= 1e9) return `${(v / 1e9).toFixed(2)}B`;
-  if (v >= 1e6) return `${(v / 1e6).toFixed(1)}M`;
+  if (v <= 0) return "0";
+  if (v >= 1e9) return `${(v / 1e9).toFixed(compact ? 1 : 2)}B`;
+  if (v >= 1e6) return `${(v / 1e6).toFixed(compact ? 0 : 1)}M`;
   if (v >= 1e3) return `${(v / 1e3).toFixed(0)}K`;
   return String(v);
 }
 
-function fmtDayLabel(day, today, yesterday) {
-  if (day === today) return `今天 · ${day.slice(5)}`;
-  if (day === yesterday) return `昨天 · ${day.slice(5)}`;
-  return day.slice(5);
+function fmtCount(n, compact = false) {
+  const v = Number(n) || 0;
+  if (v <= 0) return "0";
+  if (compact && v >= 1000) return `${(v / 1000).toFixed(1)}k`;
+  return v.toLocaleString();
 }
+
+function fmtMetric(val, metric, compact = false) {
+  if (metric === "tokens") return fmtTokens(val, compact);
+  if (metric === "calls") return fmtCount(val, compact);
+  return fmtBytes(val, compact);
+}
+
+const LOCAL_QUOTA_PY = `
+import json, os, re, time
+
+p = os.path.expanduser("~/Library/Application Support/io.github.clash-verge-rev.clash-verge-rev/profiles.yaml")
+if not os.path.isfile(p):
+    print(json.dumps({"ok": False}))
+    raise SystemExit(0)
+
+txt = open(p, "r", encoding="utf-8", errors="replace").read()
+m = re.search(r"current:\\s*(\\S+)", txt)
+cur = m.group(1) if m else ""
+idx = txt.find(f"uid: {cur}") if cur else -1
+if idx == -1:
+    print(json.dumps({"ok": False}))
+    raise SystemExit(0)
+
+blk = txt[idx:idx + 1400]
+def grab(k):
+    km = re.search(rf"{k}:\\s*(.+)", blk)
+    return km.group(1).strip().strip("'\\\"") if km else ""
+
+up = int(grab("upload") or 0)
+dn = int(grab("download") or 0)
+tot = int(grab("total") or 0)
+exp = int(grab("expire") or 0)
+name = grab("name") or "Proxy"
+rem_days = max(0, int((exp - time.time()) // 86400)) if exp > 0 else -1
+exp_str = time.strftime("%m-%d", time.localtime(exp)) if exp > 0 else ""
+
+print(json.dumps({
+    "ok": tot > 0,
+    "name": name,
+    "upload": up,
+    "download": dn,
+    "used": up + dn,
+    "total": tot,
+    "rem_days": rem_days,
+    "expire_str": exp_str,
+}, ensure_ascii=False))
+`;
 
 const TRAFFIC_STATS_PY = `
 import glob, json, os, sqlite3, sys
 from collections import defaultdict
 from datetime import datetime, timezone, timedelta
 
-days_back = int(sys.argv[1]) if len(sys.argv) > 1 else 14
+days_back = int(sys.argv[1]) if len(sys.argv) > 1 else 7
 CST = timezone(timedelta(hours=8))
 now = datetime.now(CST)
 today_str = now.strftime("%Y-%m-%d")
@@ -71,7 +125,7 @@ if not cli_dir:
     print(json.dumps({"ok": False, "error": "antigravity-cli directory not found"}))
     raise SystemExit(0)
 
-# 1. Read exact mihomo_traffic.jsonl deltas
+# 1. Exact mihomo_traffic.jsonl deltas
 exact_by_day = defaultdict(int)
 traffic_log = os.path.join(agy_home, ".local", "state", "mihomo_traffic.jsonl")
 if os.path.isfile(traffic_log):
@@ -114,7 +168,11 @@ for pid_dir in glob.glob("/proc/[0-9]*"):
 
 # 3. Scan brain transcripts modified within window
 brain_dir = os.path.join(cli_dir, "brain")
-daily = defaultdict(lambda: {"calls": 0, "prompt_tok": 0, "out_tok": 0, "sessions": set(), "sess_map": defaultdict(lambda: {"calls": 0, "prompt_tok": 0, "hint": ""})})
+daily = defaultdict(lambda: {
+    "calls": 0, "prompt_tok": 0, "cache_tok": 0, "out_tok": 0,
+    "sessions": set(),
+    "sess_map": defaultdict(lambda: {"calls": 0, "prompt_tok": 0, "hint": ""}),
+})
 
 def parse_ts(s):
     if not s:
@@ -163,12 +221,15 @@ if os.path.isdir(brain_dir):
                         if not dt or dt < cutoff_dt:
                             continue
                         day = dt.strftime("%Y-%m-%d")
-                        pt = int(o.get("input_tokens") or 0) + int(o.get("cache_read_tokens") or 0)
-                        ot = int(o.get("output_tokens") or 0)
+                        itok = int(o.get("input_tokens") or 0)
+                        ctok = int(o.get("cache_read_tokens") or 0)
+                        otok = int(o.get("output_tokens") or 0)
+                        pt = itok + ctok
                         d = daily[day]
                         d["calls"] += 1
                         d["prompt_tok"] += pt
-                        d["out_tok"] += ot
+                        d["cache_tok"] += ctok
+                        d["out_tok"] += otok
                         d["sessions"].add(cid)
                         sm = d["sess_map"][cid]
                         sm["calls"] += 1
@@ -201,17 +262,17 @@ if top_cids and os.path.isfile(db_path):
     except Exception:
         pass
 
-# 5. Assemble sorted day list (newest first)
+# 5. Assemble chronological day list (oldest -> today, for left-to-right chart!)
 all_days = []
-for i in range(days_back):
+for i in range(days_back - 1, -1, -1):
     day = (now - timedelta(days=i)).strftime("%Y-%m-%d")
     d = daily.get(day)
     ex_b = exact_by_day.get(day, 0)
     calls = d["calls"] if d else 0
     sess_cnt = len(d["sessions"]) if d else 0
     pt = d["prompt_tok"] if d else 0
+    ct = d["cache_tok"] if d else 0
     ot = d["out_tok"] if d else 0
-    # Calibrated wire estimate: ~8 bytes/prompt-token + 4 bytes/output-token (matches 5.27B tok -> ~42-47 GB wire)
     est_b = int(pt * 8 + ot * 4)
     disp_b = ex_b if ex_b > 0 else est_b
     top_list = []
@@ -232,6 +293,7 @@ for i in range(days_back):
         "calls": calls,
         "sessions": sess_cnt,
         "prompt_tok": pt,
+        "cache_tok": ct,
         "out_tok": ot,
         "top_sessions": top_list,
     })
@@ -251,9 +313,11 @@ export default class TrafficRemote extends View {
   init(_props, cx) {
     this.machine = null;
     this.daysRange = 7;
+    this.metric = "bytes"; // "bytes" | "tokens" | "calls"
     this.loading = false;
     this.error = null;
     this.data = null;
+    this.quota = null;
     this.updatedAt = 0;
     this.selectedDay = null;
     this.scroll = ScrollHandle.new();
@@ -286,24 +350,40 @@ export default class TrafficRemote extends View {
     const range = this.daysRange;
     cx.spawn(async cx => {
       try {
-        const r = await exec("python3", ["-c", TRAFFIC_STATS_PY, String(range)], {
-          on: m,
-          timeout: 12000,
-        }).catch(e => ({ code: 1, stderr: String(e) }));
-        if (r?.code === 0 && r.stdout) {
-          const parsed = JSON.parse(r.stdout.trim());
+        const [remoteRes, localRes] = await Promise.all([
+          exec("python3", ["-c", TRAFFIC_STATS_PY, String(range)], {
+            on: m,
+            timeout: 12000,
+          }).catch(e => ({ code: 1, stderr: String(e) })),
+          exec("/usr/bin/python3", ["-c", LOCAL_QUOTA_PY], {
+            on: null,
+            timeout: 3000,
+          }).catch(() => null),
+        ]);
+
+        if (localRes?.code === 0 && localRes.stdout) {
+          try {
+            const q = JSON.parse(localRes.stdout.trim());
+            if (q?.ok) this.quota = q;
+          } catch {}
+        }
+
+        if (remoteRes?.code === 0 && remoteRes.stdout) {
+          const parsed = JSON.parse(remoteRes.stdout.trim());
           if (parsed?.ok) {
             this.data = parsed;
             this.updatedAt = Date.now();
-            if (!this.selectedDay && parsed.days?.length) {
-              const firstActive = parsed.days.find(d => d.bytes > 0) ?? parsed.days[0];
-              this.selectedDay = firstActive.day;
+            const stillExists = parsed.days?.some(d => d.day === this.selectedDay);
+            if (!stillExists && parsed.days?.length) {
+              // Default to latest day with non-zero traffic, or today
+              const latestActive = [...parsed.days].reverse().find(d => d.bytes > 0) ?? parsed.days[parsed.days.length - 1];
+              this.selectedDay = latestActive.day;
             }
           } else {
             this.error = parsed?.error || "获取流量数据失败";
           }
         } else {
-          this.error = (r?.stderr || r?.stdout || `exit ${r?.code}`).trim().slice(0, 160);
+          this.error = (remoteRes?.stderr || remoteRes?.stdout || `exit ${remoteRes?.code}`).trim().slice(0, 160);
         }
       } catch (e) {
         this.error = String(e).slice(0, 160);
@@ -320,145 +400,302 @@ export default class TrafficRemote extends View {
     this.refresh(cx, true);
   }
 
+  dayMetricVal(d) {
+    if (this.metric === "tokens") return (d.prompt_tok || 0) + (d.out_tok || 0);
+    if (this.metric === "calls") return d.calls || 0;
+    return d.bytes || 0;
+  }
+
+  barColor(d, isSel, t) {
+    if (this.metric === "bytes") {
+      const gb = (d.bytes || 0) / (1024 * 1024 * 1024);
+      if (gb >= 10) return isSel ? t.ansi1 : t.ansi1 + "cc";
+      if (gb >= 3) return isSel ? t.blocked : t.blocked + "cc";
+      return isSel ? t.accent : t.accent + "b8";
+    }
+    if (this.metric === "tokens") return isSel ? t.ansi4 : t.ansi4 + "b8";
+    return isSel ? t.ansi6 : t.ansi6 + "b8";
+  }
+
+  renderChart(days, today, selDay, t) {
+    const CHART_H = 112;
+    const vals = days.map(d => this.dayMetricVal(d));
+    const maxVal = Math.max(1, ...vals);
+    const showValueTop = days.length <= 7;
+    const dense = days.length > 14;
+    const barGap = dense ? 2 : days.length > 7 ? 4 : 8;
+
+    const tickSet = new Set();
+    if (days.length <= 7) {
+      days.forEach((_, i) => tickSet.add(i));
+    } else if (days.length <= 14) {
+      [0, 3, 6, 9, days.length - 1].forEach(i => { if (i < days.length) tickSet.add(i); });
+    } else {
+      [0, 7, 14, 21, days.length - 1].forEach(i => { if (i < days.length) tickSet.add(i); });
+    }
+
+    const segBtn = (id, label, key) => {
+      const on = this.metric === key;
+      return div().id(id).h(20).px(7).flex().items_center().rounded(4).text_size(10.5).cursor_pointer()
+        .when(on, el => el.bg(t.selected))
+        .text_color(on ? t.foreground : t.muted)
+        .hover(s => s.text_color(t.foreground))
+        .on_click((_e, cx) => { this.metric = key; cx.notify(); })
+        .child(label);
+    };
+
+    const yAxisLabels = [maxVal, maxVal * 0.66, maxVal * 0.33, 0].map(v =>
+      v === 0 ? "0" : fmtMetric(v, this.metric, true)
+    );
+
+    return v_flex().p(10).gap(8).rounded(8).bg(t.raised).border(1).border_color(t.border)
+      // Chart header + metric toggle
+      .child(
+        h_flex().items_center().gap(6)
+          .child(svg("mods/traffic-remote/traffic.svg").size(13).text_color(t.accent))
+          .child(div().text_size(12).font_semibold().text_color(t.foreground).child("每日趋势"))
+          .child(div().flex_1())
+          .child(
+            h_flex().p(2).gap(1).rounded(5).bg(t.background)
+              .child(segBtn("m-bytes", "流量", "bytes"))
+              .child(segBtn("m-tokens", "Token", "tokens"))
+              .child(segBtn("m-calls", "请求", "calls"))
+          )
+      )
+      // Chart plot area (Y-axis + vertical bars with gridlines)
+      .child(
+        h_flex().gap(6).items_stretch()
+          // Y-axis
+          .child(
+            v_flex().w(34).h(CHART_H + (showValueTop ? 16 : 0)).flex_none().justify_between().items_end()
+              .when(showValueTop, el => el.pt(14))
+              .children(yAxisLabels.map((lbl, idx) =>
+                div().id(`y-${idx}`).text_size(9.5).text_color(t.dim).child(lbl)
+              ))
+          )
+          // Bars container with background horizontal gridlines
+          .child(
+            div().relative().flex_1().min_w(0).h(CHART_H + (showValueTop ? 16 : 0))
+              // Gridlines overlay (3 horizontal lines + baseline)
+              .child(
+                v_flex().absolute().left(0).right(0).top(showValueTop ? 16 : 0).h(CHART_H).justify_between()
+                  .children([0, 1, 2, 3].map(i =>
+                    div().id(`grid-${i}`).w_full().h(1).bg(i === 3 ? t.border : t.border + "66")
+                  ))
+              )
+              // Actual vertical bars
+              .child(
+                h_flex().relative().size_full().items_end().gap(barGap).px(2)
+                  .children(days.map((d, idx) => {
+                    const val = vals[idx];
+                    const isSel = selDay === d.day;
+                    const hPx = val > 0 ? Math.max(4, Math.round((val / maxVal) * (CHART_H - 4))) : 2;
+                    const col = val > 0 ? this.barColor(d, isSel, t) : t.border + "88";
+                    const tip = `${d.day} (${d.exact ? "实测" : "估算"})\n流量: ${fmtBytes(d.bytes)}  ·  请求: ${d.calls.toLocaleString()}\n会话: ${d.sessions}  ·  Prompt: ${fmtTokens(d.prompt_tok)}`;
+
+                    return v_flex().id(`bar-col-${d.day}`).flex_1().min_w(0).h_full().justify_end().items_center().gap(2)
+                      .cursor_pointer().tooltip(tip)
+                      .on_click((_e, cx) => { this.selectedDay = d.day; cx.notify(); })
+                      .when(showValueTop, el => el.child(
+                        div().h(13).text_size(9.5).text_color(isSel ? t.foreground : t.dim)
+                          .when(isSel, x => x.font_semibold())
+                          .child(val > 0 ? fmtMetric(val, this.metric, true) : "")
+                      ))
+                      .child(
+                        div().w_full().max_w(dense ? 12 : 28).h(hPx).rounded_t(dense ? 2 : 4).bg(col)
+                          .when(isSel, el => el.border(1).border_color(t.foreground))
+                          .hover(s => s.opacity(0.9))
+                      );
+                  }))
+              )
+          )
+      )
+      // X-axis date ticks
+      .child(
+        h_flex().pl(40).gap(barGap).px(2)
+          .children(days.map((d, idx) => {
+            const isSel = selDay === d.day;
+            const show = tickSet.has(idx);
+            const lbl = d.day === today ? "今天" : d.day.slice(5);
+            return div().id(`xtick-${d.day}`).flex_1().min_w(0).flex().justify_center()
+              .text_size(9.5).text_color(isSel ? t.foreground : t.dim)
+              .when(isSel, el => el.font_medium())
+              .child(show ? lbl : "");
+          }))
+      )
+      // Legend + live mihomo status
+      .child(
+        h_flex().pt(4).border_t(1).border_color(t.border + "88").items_center().gap(10).text_size(10).text_color(t.dim)
+          .when(this.metric === "bytes", el => el
+            .child(h_flex().items_center().gap(4).child(div().size(6).rounded(3).bg(t.accent)).child("<3G"))
+            .child(h_flex().items_center().gap(4).child(div().size(6).rounded(3).bg(t.blocked)).child("3-10G"))
+            .child(h_flex().items_center().gap(4).child(div().size(6).rounded(3).bg(t.ansi1)).child(">10G"))
+          )
+          .child(div().flex_1())
+          .when(Boolean(this.data), el => el.child(
+            h_flex().items_center().gap(4)
+              .child(div().size(6).rounded(3).bg((this.data.live_mihomo_count ?? 0) > 0 ? t.ansi2 : t.dim))
+              .child(`活跃 ${this.data.live_mihomo_count ?? 0} (${fmtBytes(this.data.live_mihomo_bytes ?? 0, true)})`)
+          ))
+      );
+  }
+
+  renderQuotaCard(t) {
+    if (!this.quota?.ok) return null;
+    const q = this.quota;
+    const pct = Math.min(100, Math.max(0, (q.used / q.total) * 100));
+    const fillCol = pct >= 85 ? t.ansi1 : pct >= 65 ? t.blocked : t.accent;
+    return v_flex().p(10).gap(6).rounded(8).bg(t.raised).border(1).border_color(t.border)
+      .child(
+        h_flex().items_center().gap(6)
+          .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child(`套餐额度 · ${q.name}`))
+          .child(div().flex_1())
+          .child(div().text_size(11).font_medium().text_color(t.foreground).child(`${fmtBytes(q.used)} / ${fmtBytes(q.total)}`))
+      )
+      .child(
+        div().w_full().h(6).rounded(3).bg(t.background)
+          .child(div().h_full().rounded(3).bg(fillCol).w(`${Math.max(2, Math.round(pct))}%`))
+      )
+      .child(
+        h_flex().items_center().gap(8).text_size(10.5).text_color(t.dim)
+          .child(`已用 ${pct.toFixed(1)}%`)
+          .child(`↑ ${fmtBytes(q.upload, true)} · ↓ ${fmtBytes(q.download, true)}`)
+          .child(div().flex_1())
+          .when(q.rem_days >= 0, el => el.child(`剩 ${q.rem_days} 天 (${q.expire_str})`))
+      );
+  }
+
   render(cx) {
     const t = theme();
     const m = targetMachine();
-    if (!checking() && m && (!this.data && !this.loading && !this.error || this.machine && this.machine !== m)) {
+    if (!checking() && m && ((!this.data && !this.loading && !this.error) || (this.machine && this.machine !== m))) {
       this.refresh(cx, true);
     }
 
     const days = this.data?.days ?? [];
     const today = this.data?.today ?? "";
-    const yesterday = this.data?.yesterday ?? "";
     const todayEntry = days.find(d => d.day === today) ?? { bytes: 0, calls: 0, sessions: 0, exact: false };
     const totalBytes = days.reduce((s, d) => s + (d.bytes || 0), 0);
     const totalCalls = days.reduce((s, d) => s + (d.calls || 0), 0);
-    const maxBytes = Math.max(1, ...days.map(d => d.bytes || 0));
-    const selEntry = days.find(d => d.day === this.selectedDay) ?? days[0] ?? null;
+    const totalPrompt = days.reduce((s, d) => s + (d.prompt_tok || 0), 0);
+    const totalCache = days.reduce((s, d) => s + (d.cache_tok || 0), 0);
+    const cacheRate = totalPrompt > 0 ? `${((totalCache / totalPrompt) * 100).toFixed(1)}%` : "—";
+    const selEntry = days.find(d => d.day === this.selectedDay) ?? days[days.length - 1] ?? null;
 
-    const barColor = bytes => {
-      const gb = bytes / (1024 * 1024 * 1024);
-      if (gb >= 10) return t.ansi1;
-      if (gb >= 3) return t.blocked;
-      return t.accent;
+    const rangeBtn = (daysNum, label) => {
+      const on = this.daysRange === daysNum;
+      return div().id(`tr-${daysNum}d`).h(22).px(6).flex().items_center().rounded(5).text_size(10.5).cursor_pointer()
+        .when(on, el => el.bg(t.selected))
+        .text_color(on ? t.foreground : t.muted)
+        .hover(s => s.bg(on ? t.selected : t.hover).text_color(t.foreground))
+        .on_click((_e, cx) => this.setRange(daysNum, cx))
+        .child(label);
     };
 
-    const pillBtn = (id, label, active, onClick) =>
-      div().id(id).h(22).px(7).flex().items_center().rounded(5).text_size(11).cursor_pointer()
-        .bg(active ? t.selected : t.raised)
-        .text_color(active ? t.foreground : t.muted)
-        .hover(s => s.bg(t.hover).text_color(t.foreground))
-        .on_click(onClick)
-        .child(label);
+    const kpiCard = (id, title, value, sub, accentCol = t.foreground) =>
+      v_flex().id(id).flex_1().min_w(0).p(8).rounded(7).bg(t.raised).border(1).border_color(t.border).gap(2)
+        .child(div().text_size(10).text_color(t.muted).child(title))
+        .child(div().text_size(14.5).font_semibold().text_color(accentCol).child(value))
+        .child(div().text_size(10).text_color(t.dim).truncate().child(sub));
+
+    const quotaCard = this.renderQuotaCard(t);
 
     return v_flex().id("traffic-remote-root").size_full().min_h(0).bg(t.background).text_color(t.foreground)
-      // Header
+      // Top header
       .child(
         h_flex().h(38).px(12).gap(6).flex_none().items_center().border_b(1).border_color(t.border)
           .child(svg("mods/traffic-remote/traffic.svg").size(14).text_color(t.accent))
-          .child(div().text_size(12.5).font_semibold().child("AGY Traffic"))
+          .child(div().text_size(12.5).font_semibold().child("AGY 用量"))
           .when(Boolean(m), el => el.child(
-            div().px(5).py(1).rounded(4).bg(t.raised).text_size(10.5).text_color(t.muted).child(m)
+            div().px(5).py(1).rounded(4).bg(t.raised).text_size(10).text_color(t.muted).child(m)
           ))
           .child(div().flex_1())
-          .child(pillBtn("tr-7d", "7d", this.daysRange === 7, (_e, cx) => this.setRange(7, cx)))
-          .child(pillBtn("tr-14d", "14d", this.daysRange === 14, (_e, cx) => this.setRange(14, cx)))
           .child(
-            div().id("tr-refresh").h(22).px(7).flex().items_center().rounded(5).text_size(11).cursor_pointer()
+            h_flex().p(2).gap(1).rounded(6).bg(t.raised)
+              .child(rangeBtn(7, "7天"))
+              .child(rangeBtn(14, "14天"))
+              .child(rangeBtn(30, "30天"))
+          )
+          .child(
+            div().id("tr-refresh").h(22).px(7).flex().items_center().rounded(5).text_size(10.5).cursor_pointer()
               .bg(t.raised).text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground))
               .on_click((_e, cx) => this.refresh(cx, true))
               .child(this.loading ? "…" : "刷新")
           )
       )
-      // KPI summary strip
-      .child(
-        h_flex().px(12).py(9).gap(8).flex_none().border_b(1).border_color(t.border)
-          .child(
-            v_flex().flex_1().min_w(0).p(8).rounded(7).bg(t.raised).gap(2)
-              .child(div().text_size(10.5).text_color(t.muted).child(todayEntry.exact ? "今日 (实测)" : "今日 (估算)"))
-              .child(div().text_size(14).font_semibold().text_color(t.foreground).child(fmtBytes(todayEntry.bytes)))
-              .child(div().text_size(10.5).text_color(t.dim).child(`${todayEntry.calls} 次请求 · ${todayEntry.sessions} 会话`))
-          )
-          .child(
-            v_flex().flex_1().min_w(0).p(8).rounded(7).bg(t.raised).gap(2)
-              .child(div().text_size(10.5).text_color(t.muted).child(`近 ${this.daysRange} 天合计`))
-              .child(div().text_size(14).font_semibold().text_color(t.foreground).child(fmtBytes(totalBytes)))
-              .child(div().text_size(10.5).text_color(t.dim).child(`${totalCalls.toLocaleString()} 次请求`))
-          )
-      )
-      // Live mihomo bar
-      .when(Boolean(this.data), el => el.child(
-        h_flex().px(12).py(6).gap(6).flex_none().items_center().border_b(1).border_color(t.border).text_size(11)
-          .child(div().size(6).rounded(3).bg((this.data.live_mihomo_count ?? 0) > 0 ? t.ansi2 : t.dim))
-          .child(div().text_color(t.muted).child(`活跃 mihomo: ${this.data.live_mihomo_count ?? 0}`))
-          .child(div().text_color(t.dim).child(`(当前会话累计 ${fmtBytes(this.data.live_mihomo_bytes ?? 0)})`))
-      ))
       // Error banner
       .when(Boolean(this.error), el => el.child(
         div().mx(12).mt(8).p(8).rounded(6).bg(t.ansi1 + "20").text_size(11.5).text_color(t.ansi1).child(this.error)
       ))
-      // Main scrollable body
+      // Scrollable dashboard content
       .child(
-        v_flex().id("traffic-scroll").flex_1().min_h(0).overflow_y_scrollbar().mode("hover").track_scroll(this.scroll).px(12).py(8).gap(6)
+        v_flex().id("traffic-scroll").flex_1().min_h(0).overflow_y_scrollbar().mode("hover").track_scroll(this.scroll).p(12).gap(10)
           .when(this.loading && !this.data, el => el.child(
-            div().py(24).flex().justify_center().text_size(12).text_color(t.muted).child("正在读取 remote-dev 流量记录…")
+            div().py(32).flex().justify_center().text_size(12).text_color(t.muted).child("正在加载流量看板…")
           ))
-          // Daily bars
-          .children(days.map(d => {
-            const isSel = selEntry && selEntry.day === d.day;
-            const pct = d.bytes > 0 ? Math.max(4, Math.round((d.bytes / maxBytes) * 100)) : 0;
-            const col = barColor(d.bytes);
-            return v_flex().id(`day-${d.day}`).p(8).gap(5).rounded(7).cursor_pointer()
-              .bg(isSel ? t.selected : t.raised)
-              .hover(s => s.bg(isSel ? t.selected : t.hover))
-              .on_click((_e, cx) => { this.selectedDay = d.day; cx.notify(); })
+          // 2x2 KPI Cards
+          .when(Boolean(this.data), el => el.child(
+            v_flex().gap(6)
+              .child(
+                h_flex().gap(6)
+                  .child(kpiCard("kpi-today", todayEntry.exact ? "今日流量 · 实测" : "今日流量 · 估算", fmtBytes(todayEntry.bytes), `${todayEntry.calls} 请求 · ${todayEntry.sessions} 会话`))
+                  .child(kpiCard("kpi-total", `近 ${this.daysRange} 天流量`, fmtBytes(totalBytes), `日均 ${fmtBytes(totalBytes / Math.max(1, days.length))}`))
+              )
+              .child(
+                h_flex().gap(6)
+                  .child(kpiCard("kpi-calls", "LLM 请求数", totalCalls.toLocaleString(), `Prompt ${fmtTokens(totalPrompt)}`))
+                  .child(kpiCard("kpi-cache", "缓存命中率", cacheRate, `命中 ${fmtTokens(totalCache)}`, t.ansi2))
+              )
+          ))
+          // Vertical Bar Chart Card
+          .when(days.length > 0, el => el.child(this.renderChart(days, today, selEntry?.day, t)))
+          // Proxy Quota Card
+          .when(Boolean(quotaCard), el => el.child(quotaCard))
+          // Selected Day Breakdown Card
+          .when(Boolean(selEntry), el => {
+            const maxSessBytes = Math.max(1, ...(selEntry.top_sessions ?? []).map(s => s.est_bytes || 0));
+            return v_flex().p(10).gap(7).rounded(8).bg(t.raised).border(1).border_color(t.border)
               .child(
                 h_flex().items_center().gap(6)
-                  .child(div().text_size(11.5).font_medium().text_color(t.foreground).child(fmtDayLabel(d.day, today, yesterday)))
+                  .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child(`${selEntry.day} 明细`))
                   .child(
                     div().px(4).py(1).rounded(3).text_size(9.5)
-                      .bg(d.exact ? t.ansi2 + "24" : t.dim + "20")
-                      .text_color(d.exact ? t.ansi2 : t.dim)
-                      .child(d.exact ? "实测" : "估算")
+                      .bg(selEntry.exact ? t.ansi2 + "24" : t.dim + "20")
+                      .text_color(selEntry.exact ? t.ansi2 : t.dim)
+                      .child(selEntry.exact ? "实测" : "估算")
                   )
                   .child(div().flex_1())
-                  .child(div().text_size(12).font_semibold().text_color(d.bytes > 0 ? t.foreground : t.dim).child(fmtBytes(d.bytes)))
-              )
-              // Progress bar
-              .child(
-                div().w_full().h(5).rounded(3).bg(t.background)
-                  .when(pct > 0, b => b.child(div().h_full().rounded(3).bg(col).w(`${pct}%`)))
+                  .child(div().text_size(11).font_semibold().text_color(t.accent).child(fmtBytes(selEntry.bytes)))
               )
               .child(
-                h_flex().items_center().gap(8).text_size(10.5).text_color(t.dim)
-                  .child(`${d.calls.toLocaleString()} req`)
-                  .child(`${d.sessions} sess`)
-                  .when(d.prompt_tok > 0, el => el.child(`prompt ${fmtTokens(d.prompt_tok)}`))
-              );
-          }))
-          // Selected day top sessions breakdown
-          .when(Boolean(selEntry && selEntry.top_sessions?.length), el => el.child(
-            v_flex().mt(6).pt(8).gap(6).border_t(1).border_color(t.border)
-              .child(
-                h_flex().items_center().justify_between()
-                  .child(div().text_size(11.5).font_semibold().text_color(t.muted).child(`${selEntry.day} Top 会话`))
-                  .child(div().text_size(10.5).text_color(t.dim).child("按 Prompt Tokens 排序"))
+                h_flex().gap(10).text_size(10.5).text_color(t.dim)
+                  .child(`${selEntry.calls.toLocaleString()} 请求`)
+                  .child(`${selEntry.sessions} 会话`)
+                  .child(`Prompt ${fmtTokens(selEntry.prompt_tok)}`)
               )
-              .children(selEntry.top_sessions.map(s =>
-                v_flex().id(`sess-${selEntry.day}-${s.id}`).p(7).gap(2).rounded(6).bg(t.raised)
+              .when(!selEntry.top_sessions?.length, x => x.child(
+                div().py(8).text_size(11).text_color(t.dim).child("当天无 AGY 请求记录")
+              ))
+              .children((selEntry.top_sessions ?? []).map(s => {
+                const spct = Math.max(4, Math.round(((s.est_bytes || 0) / maxSessBytes) * 100));
+                return v_flex().id(`sess-${selEntry.day}-${s.id}`).p(7).gap(4).rounded(6).bg(t.background)
                   .child(
                     h_flex().items_center().gap(6)
-                      .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.foreground).child(s.title))
-                      .child(div().flex_none().text_size(11).font_medium().text_color(t.accent).child(fmtBytes(s.est_bytes)))
+                      .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.foreground).child(s.title))
+                      .child(div().flex_none().text_size(11).font_medium().text_color(t.foreground).child(fmtBytes(s.est_bytes, true)))
                   )
                   .child(
-                    h_flex().items_center().gap(8).text_size(10.5).text_color(t.dim)
+                    div().w_full().h(3).rounded(2).bg(t.raised)
+                      .child(div().h_full().rounded(2).bg(t.accent + "cc").w(`${spct}%`))
+                  )
+                  .child(
+                    h_flex().gap(8).text_size(10).text_color(t.dim)
                       .child(s.id)
                       .child(`${s.calls} req`)
                       .child(`prompt ${fmtTokens(s.prompt_tok)}`)
-                  )
-              ))
-          ))
+                  );
+              }));
+          })
       );
   }
 }
