@@ -1,6 +1,6 @@
 // Visual AGY CLI daily traffic dashboard for Herdr sidebar (inspired by Codex Mixin).
 // Features: 2x2 KPI cards, vertical daily bar chart (Traffic / Token / Requests, 7d / 14d / 30d),
-// local Clash Verge proxy quota card, and click-to-inspect per-day Top sessions.
+// local Clash Verge proxy quota card, incremental /tmp cache (<100ms refresh), and click-to-inspect Top sessions.
 // Zero background polling when closed.
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
@@ -106,6 +106,7 @@ now = datetime.now(CST)
 today_str = now.strftime("%Y-%m-%d")
 yest_str = (now - timedelta(days=1)).strftime("%Y-%m-%d")
 cutoff_dt = (now - timedelta(days=days_back - 1)).replace(hour=0, minute=0, second=0, microsecond=0)
+cutoff_day = cutoff_dt.strftime("%Y-%m-%d")
 cutoff_ts = cutoff_dt.timestamp()
 
 base_candidates = [
@@ -166,13 +167,16 @@ for pid_dir in glob.glob("/proc/[0-9]*"):
     except OSError:
         continue
 
-# 3. Scan brain transcripts modified within window
-brain_dir = os.path.join(cli_dir, "brain")
-daily = defaultdict(lambda: {
-    "calls": 0, "prompt_tok": 0, "cache_tok": 0, "out_tok": 0,
-    "sessions": set(),
-    "sess_map": defaultdict(lambda: {"calls": 0, "prompt_tok": 0, "hint": ""}),
-})
+# 3. Load incremental local NVMe cache (/tmp/agy_traffic_cache_v1.json)
+cache_path = "/tmp/agy_traffic_cache_v1.json"
+cache = {}
+try:
+    if os.path.isfile(cache_path):
+        cache = json.load(open(cache_path, "r", encoding="utf-8"))
+        if not isinstance(cache, dict):
+            cache = {}
+except Exception:
+    cache = {}
 
 def parse_ts(s):
     if not s:
@@ -184,60 +188,97 @@ def parse_ts(s):
     except Exception:
         return None
 
+brain_dir = os.path.join(cli_dir, "brain")
+cache_dirty = False
+daily = defaultdict(lambda: {
+    "calls": 0, "prompt_tok": 0, "cache_tok": 0, "out_tok": 0,
+    "sessions": set(),
+    "sess_map": defaultdict(lambda: {"calls": 0, "prompt_tok": 0, "hint": ""}),
+})
+
 if os.path.isdir(brain_dir):
     with os.scandir(brain_dir) as it:
         for entry in it:
             if not entry.is_dir():
                 continue
-            tfile = os.path.join(entry.path, ".system_generated", "logs", "transcript.jsonl")
-            if not os.path.isfile(tfile):
-                tfile = os.path.join(entry.path, ".system_generated", "logs", "transcript_full.jsonl")
-            if not os.path.isfile(tfile):
-                continue
-            try:
-                if os.stat(tfile).st_mtime < cutoff_ts:
-                    continue
-            except OSError:
-                continue
             cid = entry.name
-            first_hint = ""
+            tfile = os.path.join(entry.path, ".system_generated", "logs", "transcript.jsonl")
             try:
-                with open(tfile, "r", encoding="utf-8", errors="replace") as f:
-                    for line in f:
-                        if not first_hint and '"USER_INPUT"' in line:
+                st = os.stat(tfile)
+            except OSError:
+                tfile = os.path.join(entry.path, ".system_generated", "logs", "transcript_full.jsonl")
+                try:
+                    st = os.stat(tfile)
+                except OSError:
+                    continue
+            if st.st_mtime < cutoff_ts:
+                continue
+
+            mtime_i = int(st.st_mtime)
+            size_i = int(st.st_size)
+            rec = cache.get(cid)
+            if not (rec and rec.get("m") == mtime_i and rec.get("s") == size_i):
+                first_hint = ""
+                per_day = defaultdict(lambda: [0, 0, 0, 0])
+                try:
+                    with open(tfile, "r", encoding="utf-8", errors="replace") as f:
+                        for line in f:
+                            if not first_hint and '"USER_INPUT"' in line:
+                                try:
+                                    o = json.loads(line)
+                                    txt = (o.get("content") or "").replace("<USER_REQUEST>", "").replace("</USER_REQUEST>", "").strip()
+                                    first_hint = " ".join(txt.split())[:70]
+                                except Exception:
+                                    pass
+                            if '"PLANNER_RESPONSE"' not in line:
+                                continue
                             try:
                                 o = json.loads(line)
-                                txt = (o.get("content") or "").replace("<USER_REQUEST>", "").replace("</USER_REQUEST>", "").strip()
-                                first_hint = " ".join(txt.split())[:70]
                             except Exception:
-                                pass
-                        if '"PLANNER_RESPONSE"' not in line:
-                            continue
-                        try:
-                            o = json.loads(line)
-                        except Exception:
-                            continue
-                        dt = parse_ts(o.get("created_at"))
-                        if not dt or dt < cutoff_dt:
-                            continue
-                        day = dt.strftime("%Y-%m-%d")
-                        itok = int(o.get("input_tokens") or 0)
-                        ctok = int(o.get("cache_read_tokens") or 0)
-                        otok = int(o.get("output_tokens") or 0)
-                        pt = itok + ctok
-                        d = daily[day]
-                        d["calls"] += 1
-                        d["prompt_tok"] += pt
-                        d["cache_tok"] += ctok
-                        d["out_tok"] += otok
-                        d["sessions"].add(cid)
-                        sm = d["sess_map"][cid]
-                        sm["calls"] += 1
-                        sm["prompt_tok"] += pt
-                        if not sm["hint"] and first_hint:
-                            sm["hint"] = first_hint
-            except OSError:
-                continue
+                                continue
+                            dt = parse_ts(o.get("created_at"))
+                            if not dt:
+                                continue
+                            day = dt.strftime("%Y-%m-%d")
+                            itok = int(o.get("input_tokens") or 0)
+                            ctok = int(o.get("cache_read_tokens") or 0)
+                            otok = int(o.get("output_tokens") or 0)
+                            b = per_day[day]
+                            b[0] += 1
+                            b[1] += (itok + ctok)
+                            b[2] += ctok
+                            b[3] += otok
+                except OSError:
+                    continue
+                rec = {"m": mtime_i, "s": size_i, "h": first_hint, "d": dict(per_day)}
+                cache[cid] = rec
+                cache_dirty = True
+
+            hint = rec.get("h") or ""
+            for day, vals in (rec.get("d") or {}).items():
+                if day < cutoff_day:
+                    continue
+                c_n, pt, ct, ot = vals
+                d = daily[day]
+                d["calls"] += c_n
+                d["prompt_tok"] += pt
+                d["cache_tok"] += ct
+                d["out_tok"] += ot
+                d["sessions"].add(cid)
+                sm = d["sess_map"][cid]
+                sm["calls"] += c_n
+                sm["prompt_tok"] += pt
+                if not sm["hint"] and hint:
+                    sm["hint"] = hint
+
+if cache_dirty:
+    try:
+        tmp_p = f"{cache_path}.{os.getpid()}.tmp"
+        with open(tmp_p, "w", encoding="utf-8") as f:
+            json.dump(cache, f, ensure_ascii=False, separators=(",", ":"))
+        os.replace(tmp_p, cache_path)
+    except Exception:
+        pass
 
 # 4. Resolve titles for top sessions from conversation_summaries.db
 top_cids = set()
@@ -262,7 +303,7 @@ if top_cids and os.path.isfile(db_path):
     except Exception:
         pass
 
-# 5. Assemble chronological day list (oldest -> today, for left-to-right chart!)
+# 5. Assemble chronological day list (oldest -> today)
 all_days = []
 for i in range(days_back - 1, -1, -1):
     day = (now - timedelta(days=i)).strftime("%Y-%m-%d")
@@ -323,19 +364,43 @@ export default class TrafficRemote extends View {
     this.scroll = ScrollHandle.new();
 
     if (!checking()) {
+      this.refreshQuota(cx);
+      this.refresh(cx, true);
       cx.timer.every(60000, cx => {
-        if (window()?.active !== false && this.data) {
+        if (window()?.active === false || this.loading) return;
+        const curM = targetMachine();
+        if (curM) {
+          this.refreshQuota(cx);
           this.refresh(cx, false);
         }
       });
     }
   }
 
+  refreshQuota(cx) {
+    if (checking()) return;
+    cx.spawn(async cx => {
+      try {
+        const r = await exec("/usr/bin/python3", ["-c", LOCAL_QUOTA_PY], {
+          on: null,
+          timeout: 3000,
+        });
+        if (r?.code === 0 && r.stdout) {
+          const q = JSON.parse(r.stdout.trim());
+          if (q?.ok) {
+            this.quota = q;
+            cx.notify();
+          }
+        }
+      } catch {}
+    });
+  }
+
   refresh(cx, force = false) {
     if (checking() || this.loading) return;
     const m = targetMachine();
     if (!m) {
-      this.error = "未检测到远程主机";
+      this.error = "未检测到已连接的远端机器（如 remote-dev）";
       cx.notify();
       return;
     }
@@ -350,32 +415,17 @@ export default class TrafficRemote extends View {
     const range = this.daysRange;
     cx.spawn(async cx => {
       try {
-        const [remoteRes, localRes] = await Promise.all([
-          exec("python3", ["-c", TRAFFIC_STATS_PY, String(range)], {
-            on: m,
-            timeout: 12000,
-          }).catch(e => ({ code: 1, stderr: String(e) })),
-          exec("/usr/bin/python3", ["-c", LOCAL_QUOTA_PY], {
-            on: null,
-            timeout: 3000,
-          }).catch(() => null),
-        ]);
-
-        if (localRes?.code === 0 && localRes.stdout) {
-          try {
-            const q = JSON.parse(localRes.stdout.trim());
-            if (q?.ok) this.quota = q;
-          } catch {}
-        }
-
-        if (remoteRes?.code === 0 && remoteRes.stdout) {
-          const parsed = JSON.parse(remoteRes.stdout.trim());
+        const r = await exec("python3", ["-c", TRAFFIC_STATS_PY, String(range)], {
+          on: m,
+          timeout: 15000,
+        });
+        if (r?.code === 0 && r.stdout) {
+          const parsed = JSON.parse(r.stdout.trim());
           if (parsed?.ok) {
             this.data = parsed;
             this.updatedAt = Date.now();
             const stillExists = parsed.days?.some(d => d.day === this.selectedDay);
             if (!stillExists && parsed.days?.length) {
-              // Default to latest day with non-zero traffic, or today
               const latestActive = [...parsed.days].reverse().find(d => d.bytes > 0) ?? parsed.days[parsed.days.length - 1];
               this.selectedDay = latestActive.day;
             }
@@ -383,7 +433,7 @@ export default class TrafficRemote extends View {
             this.error = parsed?.error || "获取流量数据失败";
           }
         } else {
-          this.error = (remoteRes?.stderr || remoteRes?.stdout || `exit ${remoteRes?.code}`).trim().slice(0, 160);
+          this.error = (r?.stderr || r?.stdout || `exit ${r?.code}`).trim().slice(0, 160);
         }
       } catch (e) {
         this.error = String(e).slice(0, 160);
@@ -462,10 +512,9 @@ export default class TrafficRemote extends View {
               .child(segBtn("m-calls", "请求", "calls"))
           )
       )
-      // Chart plot area (Y-axis + vertical bars with gridlines)
+      // Chart plot area
       .child(
         h_flex().gap(6).items_stretch()
-          // Y-axis
           .child(
             v_flex().w(34).h(CHART_H + (showValueTop ? 16 : 0)).flex_none().justify_between().items_end()
               .when(showValueTop, el => el.pt(14))
@@ -473,17 +522,14 @@ export default class TrafficRemote extends View {
                 div().id(`y-${idx}`).text_size(9.5).text_color(t.dim).child(lbl)
               ))
           )
-          // Bars container with background horizontal gridlines
           .child(
             div().relative().flex_1().min_w(0).h(CHART_H + (showValueTop ? 16 : 0))
-              // Gridlines overlay (3 horizontal lines + baseline)
               .child(
                 v_flex().absolute().left(0).right(0).top(showValueTop ? 16 : 0).h(CHART_H).justify_between()
                   .children([0, 1, 2, 3].map(i =>
                     div().id(`grid-${i}`).w_full().h(1).bg(i === 3 ? t.border : t.border + "66")
                   ))
               )
-              // Actual vertical bars
               .child(
                 h_flex().relative().size_full().items_end().gap(barGap).px(2)
                   .children(days.map((d, idx) => {
@@ -567,10 +613,7 @@ export default class TrafficRemote extends View {
 
   render(cx) {
     const t = theme();
-    const m = targetMachine();
-    if (!checking() && m && ((!this.data && !this.loading && !this.error) || (this.machine && this.machine !== m))) {
-      this.refresh(cx, true);
-    }
+    const m = this.machine || targetMachine();
 
     const days = this.data?.days ?? [];
     const today = this.data?.today ?? "";
@@ -619,7 +662,7 @@ export default class TrafficRemote extends View {
           .child(
             div().id("tr-refresh").h(22).px(7).flex().items_center().rounded(5).text_size(10.5).cursor_pointer()
               .bg(t.raised).text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground))
-              .on_click((_e, cx) => this.refresh(cx, true))
+              .on_click((_e, cx) => { this.refreshQuota(cx); this.refresh(cx, true); })
               .child(this.loading ? "…" : "刷新")
           )
       )
