@@ -716,13 +716,13 @@ export default class TrafficRemote extends View {
 
     const winLabel = w => (w === "weekly" ? "周额度" : w === "5h" ? "5h 额度" : w);
 
-    return v_flex().p(10).gap(7).rounded(8).bg(t.raised).border(1).border_color(t.border)
+    return v_flex().size_full().p(9).gap(6).rounded(8).bg(t.raised).border(1).border_color(t.border)
       .child(
         h_flex().items_center().gap(6)
-          .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child("AGY 账号额度"))
+          .child(div().text_size(11).font_semibold().text_color(t.foreground).child("AGY 账号额度"))
           .child(div().flex_1())
           .child(
-            div().text_size(10).text_color(t.dim)
+            div().text_size(9.5).text_color(t.dim)
               .child(this.agyUsageLoading ? "同步中…" : (this.agyUsage?.cached ? "缓存 · 3m" : "刚刚更新"))
           )
       )
@@ -730,15 +730,15 @@ export default class TrafficRemote extends View {
         div().py(6).text_size(10.5).text_color(t.dim).child("正在读取 agy usage …")
       ))
       .when(groups.length > 0, el => el.child(
-        h_flex().gap(6).items_stretch()
+        (this.isDialog ? h_flex().gap(6).items_stretch() : v_flex().gap(5))
           .children(groups.map((g, gi) =>
-            v_flex().id(`agy-grp-${gi}`).flex_1().min_w(0).p(7).gap(5).rounded(6).bg(t.background)
+            v_flex().id(`agy-grp-${gi}`).when(this.isDialog, x => x.flex_1().min_w(0)).p(6).gap(4).rounded(6).bg(t.background)
               .child(div().text_size(10.5).font_medium().text_color(t.foreground).truncate().child(shortGroupName(g.name)))
               .children((g.buckets ?? []).map((b, bi) => {
                 const frac = Math.max(0, Math.min(1, Number(b.remaining ?? 1)));
                 const pct = frac * 100;
                 const col = remColor(frac);
-                return v_flex().id(`agy-b-${gi}-${bi}`).gap(3)
+                return v_flex().id(`agy-b-${gi}-${bi}`).gap(2)
                   .child(
                     h_flex().items_center().gap(4).text_size(10)
                       .child(div().text_color(t.muted).flex_none().child(winLabel(b.window)))
@@ -759,23 +759,31 @@ export default class TrafficRemote extends View {
     const q = this.quota;
     const pct = Math.min(100, Math.max(0, (q.used / q.total) * 100));
     const fillCol = pct >= 85 ? t.ansi1 : pct >= 65 ? t.blocked : t.accent;
-    return v_flex().p(10).gap(6).rounded(8).bg(t.raised).border(1).border_color(t.border)
+    return v_flex().size_full().p(9).gap(6).rounded(8).bg(t.raised).border(1).border_color(t.border).justify_between()
       .child(
         h_flex().items_center().gap(6)
-          .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child(`套餐额度 · ${q.name}`))
+          .child(div().text_size(11).font_semibold().text_color(t.foreground).truncate().child(`套餐 · ${q.name}`))
           .child(div().flex_1())
-          .child(div().text_size(11).font_medium().text_color(t.foreground).child(`${fmtBytes(q.used)} / ${fmtBytes(q.total)}`))
+          .when(q.rem_days >= 0, el => el.child(div().text_size(9.5).text_color(t.dim).flex_none().child(`剩 ${q.rem_days} 天 (${q.expire_str})`)))
       )
       .child(
-        div().w_full().h(6).rounded(3).bg(t.background)
-          .child(div().h_full().rounded(3).bg(fillCol).w(`${Math.max(2, Math.round(pct))}%`))
-      )
-      .child(
-        h_flex().items_center().gap(8).text_size(10.5).text_color(t.dim)
-          .child(`已用 ${pct.toFixed(1)}%`)
-          .child(`↑ ${fmtBytes(q.upload, true)} · ↓ ${fmtBytes(q.download, true)}`)
-          .child(div().flex_1())
-          .when(q.rem_days >= 0, el => el.child(`剩 ${q.rem_days} 天 (${q.expire_str})`))
+        v_flex().p(7).gap(6).rounded(6).bg(t.background)
+          .child(
+            h_flex().items_baseline().gap(4)
+              .child(div().text_size(14).font_semibold().text_color(t.foreground).child(fmtBytes(q.used)))
+              .child(div().text_size(10.5).text_color(t.dim).child(`/ ${fmtBytes(q.total, true)}`))
+              .child(div().flex_1())
+              .child(div().text_size(11).font_semibold().text_color(fillCol).child(`${pct.toFixed(1)}%`))
+          )
+          .child(
+            div().w_full().h(6).rounded(3).bg(t.raised)
+              .child(div().h_full().rounded(3).bg(fillCol).w(`${Math.max(2, Math.round(pct))}%`))
+          )
+          .child(
+            h_flex().items_center().gap(8).text_size(10).text_color(t.dim)
+              .child(`↑ 上传 ${fmtBytes(q.upload, true)}`)
+              .child(`↓ 下载 ${fmtBytes(q.download, true)}`)
+          )
       );
   }
 
@@ -880,15 +888,11 @@ export default class TrafficRemote extends View {
           ))
           // Vertical Bar Chart Card
           .when(days.length > 0, el => el.child(this.renderChart(days, today, selEntry?.day, t)))
-          // Quotas (AGY account limits + Proxy subscription quota)
+          // Quotas: 1x2 side-by-side (AGY account limits | Proxy subscription quota)
           .when(Boolean(agyUsageCard || quotaCard), el => el.child(
-            this.isDialog && agyUsageCard && quotaCard
-              ? h_flex().gap(8).items_start()
-                  .child(div().flex_1().min_w(0).child(agyUsageCard))
-                  .child(div().flex_1().min_w(0).child(quotaCard))
-              : v_flex().gap(8)
-                  .when(Boolean(agyUsageCard), x => x.child(agyUsageCard))
-                  .when(Boolean(quotaCard), x => x.child(quotaCard))
+            h_flex().gap(8).items_stretch()
+              .when(Boolean(agyUsageCard), x => x.child(div().flex_1().min_w(0).child(agyUsageCard)))
+              .when(Boolean(quotaCard), x => x.child(div().flex_1().min_w(0).child(quotaCard)))
           ))
           // Selected Day Breakdown Card
           .when(Boolean(selEntry), el => {
