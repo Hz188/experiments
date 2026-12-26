@@ -57,6 +57,81 @@ function fmtMetric(val, metric, compact = false) {
   return fmtBytes(val, compact);
 }
 
+function fmtCountdown(isoStr) {
+  if (!isoStr) return "已满";
+  const ms = Date.parse(isoStr) - Date.now();
+  if (!Number.isFinite(ms) || ms <= 0) return "即将重置";
+  const mins = Math.floor(ms / 60000);
+  const d = Math.floor(mins / (60 * 24));
+  const h = Math.floor((mins % (60 * 24)) / 60);
+  const m = mins % 60;
+  if (d > 0) return `${d}d ${h}h 后重置`;
+  if (h > 0) return `${h}h ${m}m 后重置`;
+  return `${m}m 后重置`;
+}
+
+const AGY_USAGE_PY = `
+import json, os, subprocess, sys, time
+
+force = len(sys.argv) > 1 and sys.argv[1] == "1"
+cache_path = "/tmp/agy_usage_cache_v1.json"
+ttl = 180
+
+if not force and os.path.isfile(cache_path):
+    try:
+        st = os.stat(cache_path)
+        if time.time() - st.st_mtime < ttl:
+            cached = json.load(open(cache_path, "r", encoding="utf-8"))
+            if cached.get("ok"):
+                cached["cached"] = True
+                print(json.dumps(cached, ensure_ascii=False))
+                raise SystemExit(0)
+    except Exception:
+        pass
+
+launchers = [
+    "/data/shared/<USER>/tool/agy/launcher",
+]
+launcher = next((p for p in launchers if os.path.isfile(p)), None)
+if not launcher:
+    print(json.dumps({"ok": False, "error": "agy launcher not found"}))
+    raise SystemExit(0)
+
+try:
+    r = subprocess.run([launcher, "usage", "--json"], capture_output=True, text=True, timeout=18)
+    if r.returncode != 0 or not r.stdout.strip():
+        print(json.dumps({"ok": False, "error": (r.stderr or r.stdout or f"exit {r.returncode}").strip()[:120]}))
+        raise SystemExit(0)
+    raw = json.loads(r.stdout.strip())
+    groups = (((raw.get("command") or {}).get("data") or {}).get("groups")) or []
+    out_groups = []
+    for g in groups:
+        buckets = []
+        for b in (g.get("buckets") or []):
+            buckets.append({
+                "id": b.get("id") or "",
+                "window": b.get("window") or "",
+                "name": b.get("name") or "",
+                "remaining": float(b.get("remaining_fraction") if b.get("remaining_fraction") is not None else 1.0),
+                "reset_time": b.get("reset_time") or "",
+            })
+        out_groups.append({
+            "name": g.get("name") or "",
+            "buckets": buckets,
+        })
+    res = {"ok": True, "ts": int(time.time()), "cached": False, "groups": out_groups}
+    try:
+        tmp = f"{cache_path}.{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(res, f, ensure_ascii=False, separators=(",", ":"))
+        os.replace(tmp, cache_path)
+    except Exception:
+        pass
+    print(json.dumps(res, ensure_ascii=False))
+except Exception as e:
+    print(json.dumps({"ok": False, "error": str(e)[:120]}))
+`;
+
 const LOCAL_QUOTA_PY = `
 import json, os, re, time
 
@@ -363,6 +438,8 @@ export default class TrafficRemote extends View {
     this.error = null;
     this.data = null;
     this.quota = null;
+    this.agyUsage = null;
+    this.agyUsageLoading = false;
     this.updatedAt = 0;
     this.selectedDay = props()?.selectedDay ?? null;
     this.scroll = ScrollHandle.new();
@@ -372,15 +449,43 @@ export default class TrafficRemote extends View {
     if (!checking()) {
       this.refreshQuota(cx);
       this.refresh(cx, true);
+      this.refreshAgyUsage(cx, false);
       cx.timer.every(60000, cx => {
         if (window()?.active === false || this.loading) return;
         const curM = targetMachine();
         if (curM) {
           this.refreshQuota(cx);
           this.refresh(cx, false);
+          this.refreshAgyUsage(cx, false);
         }
       });
     }
+  }
+
+  refreshAgyUsage(cx, force = false) {
+    if (checking() || this.agyUsageLoading) return;
+    const m = targetMachine();
+    if (!m) return;
+    this.agyUsageLoading = true;
+    cx.notify();
+    cx.spawn(async cx => {
+      try {
+        const r = await exec("python3", ["-c", AGY_USAGE_PY, force ? "1" : "0"], {
+          on: m,
+          timeout: 22000,
+        });
+        if (r?.code === 0 && r.stdout) {
+          const parsed = JSON.parse(r.stdout.trim());
+          if (parsed?.ok) {
+            this.agyUsage = parsed;
+          }
+        }
+      } catch {
+      } finally {
+        this.agyUsageLoading = false;
+        cx.notify();
+      }
+    });
   }
 
   refreshQuota(cx) {
@@ -592,6 +697,60 @@ export default class TrafficRemote extends View {
       );
   }
 
+  renderAgyUsageCard(t) {
+    const groups = this.agyUsage?.groups ?? [];
+    if (!groups.length && !this.agyUsageLoading) return null;
+
+    const remColor = frac => {
+      if (frac <= 0.15) return t.ansi1;
+      if (frac <= 0.4) return t.blocked;
+      return t.ansi2;
+    };
+
+    const shortGroupName = name => {
+      if (/gemini/i.test(name)) return "Gemini Models";
+      if (/claude|gpt/i.test(name)) return "Claude & GPT";
+      return name;
+    };
+
+    const winLabel = w => (w === "weekly" ? "周额度" : w === "5h" ? "5h 额度" : w);
+
+    return v_flex().p(10).gap(7).rounded(8).bg(t.raised).border(1).border_color(t.border)
+      .child(
+        h_flex().items_center().gap(6)
+          .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child("AGY 账号额度"))
+          .child(div().flex_1())
+          .child(
+            div().text_size(10).text_color(t.dim)
+              .child(this.agyUsageLoading ? "同步中…" : (this.agyUsage?.cached ? "缓存 · 3m" : "刚刚更新"))
+          )
+      )
+      .when(!groups.length && this.agyUsageLoading, el => el.child(
+        div().py(6).text_size(10.5).text_color(t.dim).child("正在读取 agy usage …")
+      ))
+      .children(groups.map((g, gi) =>
+        v_flex().id(`agy-grp-${gi}`).p(7).gap(5).rounded(6).bg(t.background)
+          .child(div().text_size(11).font_medium().text_color(t.foreground).child(shortGroupName(g.name)))
+          .children((g.buckets ?? []).map((b, bi) => {
+            const frac = Math.max(0, Math.min(1, Number(b.remaining ?? 1)));
+            const pct = frac * 100;
+            const col = remColor(frac);
+            return v_flex().id(`agy-b-${gi}-${bi}`).gap(3)
+              .child(
+                h_flex().items_center().gap(6).text_size(10.5)
+                  .child(div().text_color(t.muted).child(winLabel(b.window)))
+                  .child(div().flex_1())
+                  .child(div().text_color(t.dim).child(fmtCountdown(b.reset_time)))
+                  .child(div().w(44).flex().justify_end().font_semibold().text_color(col).child(`${pct.toFixed(1)}%`))
+              )
+              .child(
+                div().w_full().h(5).rounded(3).bg(t.raised)
+                  .child(div().h_full().rounded(3).bg(col).w(`${Math.max(2, Math.round(pct))}%`))
+              );
+          }))
+      ));
+  }
+
   renderQuotaCard(t) {
     if (!this.quota?.ok) return null;
     const q = this.quota;
@@ -648,6 +807,7 @@ export default class TrafficRemote extends View {
         .child(div().text_size(10).text_color(t.dim).truncate().child(sub));
 
     const quotaCard = this.renderQuotaCard(t);
+    const agyUsageCard = this.renderAgyUsageCard(t);
 
     return v_flex().id(this.isDialog ? "traffic-dialog-root" : "traffic-remote-root").size_full().min_h(0).bg(t.background).text_color(t.foreground)
       .when(Boolean(this.focus), el => el.track_focus(this.focus).on_key_down((e, cx) => {
@@ -687,7 +847,7 @@ export default class TrafficRemote extends View {
           .child(
             div().id("tr-refresh").h(22).px(7).flex().items_center().rounded(5).text_size(10.5).cursor_pointer()
               .bg(t.raised).text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground))
-              .on_click((_e, cx) => { this.refreshQuota(cx); this.refresh(cx, true); })
+              .on_click((_e, cx) => { this.refreshQuota(cx); this.refresh(cx, true); this.refreshAgyUsage(cx, true); })
               .child(this.loading ? "…" : "刷新")
           )
           .when(this.isDialog, el => el.child(
@@ -729,8 +889,16 @@ export default class TrafficRemote extends View {
           ))
           // Vertical Bar Chart Card
           .when(days.length > 0, el => el.child(this.renderChart(days, today, selEntry?.day, t)))
-          // Proxy Quota Card
-          .when(Boolean(quotaCard), el => el.child(quotaCard))
+          // Quotas (AGY account limits + Proxy subscription quota)
+          .when(Boolean(agyUsageCard || quotaCard), el => el.child(
+            this.isDialog && agyUsageCard && quotaCard
+              ? h_flex().gap(8).items_start()
+                  .child(div().flex_1().min_w(0).child(agyUsageCard))
+                  .child(div().flex_1().min_w(0).child(quotaCard))
+              : v_flex().gap(8)
+                  .when(Boolean(agyUsageCard), x => x.child(agyUsageCard))
+                  .when(Boolean(quotaCard), x => x.child(quotaCard))
+          ))
           // Selected Day Breakdown Card
           .when(Boolean(selEntry), el => {
             const maxSessBytes = Math.max(1, ...(selEntry.top_sessions ?? []).map(s => s.est_bytes || 0));
