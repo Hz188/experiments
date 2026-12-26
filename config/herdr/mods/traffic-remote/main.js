@@ -11,6 +11,9 @@ import {
   theme,
   window,
   checking,
+  openOverlay,
+  closeOverlay,
+  props,
 } from "herdr";
 
 function targetMachine() {
@@ -352,16 +355,19 @@ print(json.dumps({
 
 export default class TrafficRemote extends View {
   init(_props, cx) {
+    this.isDialog = Boolean(props()?.dialog);
     this.machine = null;
-    this.daysRange = 7;
-    this.metric = "bytes"; // "bytes" | "tokens" | "calls"
+    this.daysRange = props()?.daysRange ?? (this.isDialog ? 30 : 7);
+    this.metric = props()?.metric ?? "bytes"; // "bytes" | "tokens" | "calls"
     this.loading = false;
     this.error = null;
     this.data = null;
     this.quota = null;
     this.updatedAt = 0;
-    this.selectedDay = null;
+    this.selectedDay = props()?.selectedDay ?? null;
     this.scroll = ScrollHandle.new();
+    this.focus = this.isDialog ? cx.focus_handle() : null;
+    if (this.focus) this.focus.focus();
 
     if (!checking()) {
       this.refreshQuota(cx);
@@ -468,12 +474,12 @@ export default class TrafficRemote extends View {
   }
 
   renderChart(days, today, selDay, t) {
-    const CHART_H = 112;
+    const CHART_H = this.isDialog ? 176 : 112;
     const vals = days.map(d => this.dayMetricVal(d));
     const maxVal = Math.max(1, ...vals);
-    const showValueTop = days.length <= 7;
+    const showValueTop = this.isDialog ? days.length <= 14 : days.length <= 7;
     const dense = days.length > 14;
-    const barGap = dense ? 2 : days.length > 7 ? 4 : 8;
+    const barGap = this.isDialog ? (dense ? 5 : 10) : (dense ? 2 : days.length > 7 ? 4 : 8);
 
     const tickSet = new Set();
     if (days.length <= 7) {
@@ -643,12 +649,18 @@ export default class TrafficRemote extends View {
 
     const quotaCard = this.renderQuotaCard(t);
 
-    return v_flex().id("traffic-remote-root").size_full().min_h(0).bg(t.background).text_color(t.foreground)
+    return v_flex().id(this.isDialog ? "traffic-dialog-root" : "traffic-remote-root").size_full().min_h(0).bg(t.background).text_color(t.foreground)
+      .when(Boolean(this.focus), el => el.track_focus(this.focus).on_key_down((e, cx) => {
+        if (e.key === "escape" && props()?.overlay) {
+          closeOverlay(props().overlay);
+          cx.stop_propagation();
+        }
+      }))
       // Top header
       .child(
-        h_flex().h(38).px(12).gap(6).flex_none().items_center().border_b(1).border_color(t.border)
+        h_flex().h(this.isDialog ? 44 : 38).px(12).gap(6).flex_none().items_center().border_b(1).border_color(t.border)
           .child(svg("mods/traffic-remote/traffic.svg").size(14).text_color(t.accent))
-          .child(div().text_size(12.5).font_semibold().child("AGY 用量"))
+          .child(div().text_size(this.isDialog ? 13.5 : 12.5).font_semibold().child("AGY 用量"))
           .when(Boolean(m), el => el.child(
             div().px(5).py(1).rounded(4).bg(t.raised).text_size(10).text_color(t.muted).child(m)
           ))
@@ -659,12 +671,31 @@ export default class TrafficRemote extends View {
               .child(rangeBtn(14, "14天"))
               .child(rangeBtn(30, "30天"))
           )
+          .when(!this.isDialog, el => el.child(
+            div().id("tr-expand").h(22).px(7).flex().items_center().rounded(5).text_size(10.5).cursor_pointer()
+              .bg(t.raised).text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground))
+              .tooltip("展开宽屏大看板 (支持 30 天柱状图)")
+              .on_click(() => openOverlay({
+                mod: "traffic-remote",
+                kind: "dialog",
+                width: 880,
+                height: 640,
+                props: { dialog: true, daysRange: this.daysRange, metric: this.metric, selectedDay: this.selectedDay },
+              }))
+              .child("大看板")
+          ))
           .child(
             div().id("tr-refresh").h(22).px(7).flex().items_center().rounded(5).text_size(10.5).cursor_pointer()
               .bg(t.raised).text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground))
               .on_click((_e, cx) => { this.refreshQuota(cx); this.refresh(cx, true); })
               .child(this.loading ? "…" : "刷新")
           )
+          .when(this.isDialog, el => el.child(
+            div().id("tr-close").h(22).px(7).flex().items_center().rounded(5).text_size(10.5).cursor_pointer()
+              .bg(t.raised).text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground))
+              .on_click(() => { if (props()?.overlay) closeOverlay(props().overlay); })
+              .child("关闭")
+          ))
       )
       // Error banner
       .when(Boolean(this.error), el => el.child(
@@ -676,19 +707,25 @@ export default class TrafficRemote extends View {
           .when(this.loading && !this.data, el => el.child(
             div().py(32).flex().justify_center().text_size(12).text_color(t.muted).child("正在加载流量看板…")
           ))
-          // 2x2 KPI Cards
+          // KPI Cards (4-in-a-row in dialog, 2x2 in sidebar)
           .when(Boolean(this.data), el => el.child(
-            v_flex().gap(6)
-              .child(
-                h_flex().gap(6)
+            this.isDialog
+              ? h_flex().gap(8)
                   .child(kpiCard("kpi-today", todayEntry.exact ? "今日流量 · 实测" : "今日流量 · 估算", fmtBytes(todayEntry.bytes), `${todayEntry.calls} 请求 · ${todayEntry.sessions} 会话`))
                   .child(kpiCard("kpi-total", `近 ${this.daysRange} 天流量`, fmtBytes(totalBytes), `日均 ${fmtBytes(totalBytes / Math.max(1, days.length))}`))
-              )
-              .child(
-                h_flex().gap(6)
                   .child(kpiCard("kpi-calls", "LLM 请求数", totalCalls.toLocaleString(), `Prompt ${fmtTokens(totalPrompt)}`))
                   .child(kpiCard("kpi-cache", "缓存命中率", cacheRate, `命中 ${fmtTokens(totalCache)}`, t.ansi2))
-              )
+              : v_flex().gap(6)
+                  .child(
+                    h_flex().gap(6)
+                      .child(kpiCard("kpi-today", todayEntry.exact ? "今日流量 · 实测" : "今日流量 · 估算", fmtBytes(todayEntry.bytes), `${todayEntry.calls} 请求 · ${todayEntry.sessions} 会话`))
+                      .child(kpiCard("kpi-total", `近 ${this.daysRange} 天流量`, fmtBytes(totalBytes), `日均 ${fmtBytes(totalBytes / Math.max(1, days.length))}`))
+                  )
+                  .child(
+                    h_flex().gap(6)
+                      .child(kpiCard("kpi-calls", "LLM 请求数", totalCalls.toLocaleString(), `Prompt ${fmtTokens(totalPrompt)}`))
+                      .child(kpiCard("kpi-cache", "缓存命中率", cacheRate, `命中 ${fmtTokens(totalCache)}`, t.ansi2))
+                  )
           ))
           // Vertical Bar Chart Card
           .when(days.length > 0, el => el.child(this.renderChart(days, today, selEntry?.day, t)))
@@ -697,47 +734,49 @@ export default class TrafficRemote extends View {
           // Selected Day Breakdown Card
           .when(Boolean(selEntry), el => {
             const maxSessBytes = Math.max(1, ...(selEntry.top_sessions ?? []).map(s => s.est_bytes || 0));
-            return v_flex().p(10).gap(7).rounded(8).bg(t.raised).border(1).border_color(t.border)
-              .child(
-                h_flex().items_center().gap(6)
-                  .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child(`${selEntry.day} 明细`))
-                  .child(
-                    div().px(4).py(1).rounded(3).text_size(9.5)
-                      .bg(selEntry.exact ? t.ansi2 + "24" : t.dim + "20")
-                      .text_color(selEntry.exact ? t.ansi2 : t.dim)
-                      .child(selEntry.exact ? "实测" : "估算")
-                  )
-                  .child(div().flex_1())
-                  .child(div().text_size(11).font_semibold().text_color(t.accent).child(fmtBytes(selEntry.bytes)))
-              )
-              .child(
-                h_flex().gap(10).text_size(10.5).text_color(t.dim)
-                  .child(`${selEntry.calls.toLocaleString()} 请求`)
-                  .child(`${selEntry.sessions} 会话`)
-                  .child(`Prompt ${fmtTokens(selEntry.prompt_tok)}`)
-              )
-              .when(!selEntry.top_sessions?.length, x => x.child(
-                div().py(8).text_size(11).text_color(t.dim).child("当天无 AGY 请求记录")
-              ))
-              .children((selEntry.top_sessions ?? []).map(s => {
-                const spct = Math.max(4, Math.round(((s.est_bytes || 0) / maxSessBytes) * 100));
-                return v_flex().id(`sess-${selEntry.day}-${s.id}`).p(7).gap(4).rounded(6).bg(t.background)
-                  .child(
-                    h_flex().items_center().gap(6)
-                      .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.foreground).child(s.title))
-                      .child(div().flex_none().text_size(11).font_medium().text_color(t.foreground).child(fmtBytes(s.est_bytes, true)))
-                  )
-                  .child(
-                    div().w_full().h(3).rounded(2).bg(t.raised)
-                      .child(div().h_full().rounded(2).bg(t.accent + "cc").w(`${spct}%`))
-                  )
-                  .child(
-                    h_flex().gap(8).text_size(10).text_color(t.dim)
-                      .child(s.id)
-                      .child(`${s.calls} req`)
-                      .child(`prompt ${fmtTokens(s.prompt_tok)}`)
-                  );
-              }));
+            return el.child(
+              v_flex().p(10).gap(7).rounded(8).bg(t.raised).border(1).border_color(t.border)
+                .child(
+                  h_flex().items_center().gap(6)
+                    .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child(`${selEntry.day} 明细`))
+                    .child(
+                      div().px(4).py(1).rounded(3).text_size(9.5)
+                        .bg(selEntry.exact ? t.ansi2 + "24" : t.dim + "20")
+                        .text_color(selEntry.exact ? t.ansi2 : t.dim)
+                        .child(selEntry.exact ? "实测" : "估算")
+                    )
+                    .child(div().flex_1())
+                    .child(div().text_size(11).font_semibold().text_color(t.accent).child(fmtBytes(selEntry.bytes)))
+                )
+                .child(
+                  h_flex().gap(10).text_size(10.5).text_color(t.dim)
+                    .child(`${selEntry.calls.toLocaleString()} 请求`)
+                    .child(`${selEntry.sessions} 会话`)
+                    .child(`Prompt ${fmtTokens(selEntry.prompt_tok)}`)
+                )
+                .when(!selEntry.top_sessions?.length, x => x.child(
+                  div().py(8).text_size(11).text_color(t.dim).child("当天无 AGY 请求记录")
+                ))
+                .children((selEntry.top_sessions ?? []).map(s => {
+                  const spct = Math.max(4, Math.round(((s.est_bytes || 0) / maxSessBytes) * 100));
+                  return v_flex().id(`sess-${selEntry.day}-${s.id}`).p(7).gap(4).rounded(6).bg(t.background)
+                    .child(
+                      h_flex().items_center().gap(6)
+                        .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.foreground).child(s.title))
+                        .child(div().flex_none().text_size(11).font_medium().text_color(t.foreground).child(fmtBytes(s.est_bytes, true)))
+                    )
+                    .child(
+                      div().w_full().h(3).rounded(2).bg(t.raised)
+                        .child(div().h_full().rounded(2).bg(t.accent + "cc").w(`${spct}%`))
+                    )
+                    .child(
+                      h_flex().gap(8).text_size(10).text_color(t.dim)
+                        .child(s.id)
+                        .child(`${s.calls} req`)
+                        .child(`prompt ${fmtTokens(s.prompt_tok)}`)
+                    );
+                }))
+            );
           })
       );
   }
