@@ -1,4 +1,4 @@
-# experiments
+# workflows
 
 Everything is born from a simple experiment.
 

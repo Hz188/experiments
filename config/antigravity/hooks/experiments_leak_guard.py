@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Antigravity PreToolUse hook: block git commit/push in ~/Desktop/experiments on leak hits.
+"""Antigravity PreToolUse hook: block git commit/push in ~/Desktop/workflows on leak hits.
 
 Scans staged changes (plus working-tree changes when `git add` is chained in the same
 command, and unpushed commits when running `git push`) for:
@@ -32,7 +32,10 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_REPO_DIR = Path(
-    os.environ.get("EXPERIMENTS_REPO_DIR", os.path.expanduser("~/Desktop/experiments"))
+    os.environ.get(
+        "WORKFLOWS_REPO_DIR",
+        os.environ.get("EXPERIMENTS_REPO_DIR", os.path.expanduser("~/Desktop/workflows")),
+    )
 ).resolve()
 
 LOCAL_PATTERNS_FILE = Path(
@@ -426,7 +429,7 @@ def _targets_repo(cmd: str, cwd_str: str | None, repo: Path) -> bool:
             if resolved is not None and _is_subpath(resolved, repo):
                 return True
 
-    if str(repo) in cmd or "Desktop/experiments" in cmd:
+    if str(repo) in cmd or "Desktop/workflows" in cmd:
         return True
     return False
 
