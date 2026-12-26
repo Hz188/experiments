@@ -387,7 +387,8 @@ export default class TabsCustom extends View {
       if (active >= 0) this.scroll.scroll_to_item(active);
     }
     const baseEnabled = shared("workspace.panels") ?? ["files", "changes"];
-    const enabled = baseEnabled.includes("jobs") ? baseEnabled : [...baseEnabled, "jobs"];
+    let enabled = baseEnabled.includes("jobs") ? baseEnabled : [...baseEnabled, "jobs"];
+    if (!enabled.includes("traffic")) enabled = [...enabled, "traffic"];
     const windows = w?.platform === "windows";
     const rowWidth = (this.rowWidth ?? Infinity) / settings().zoom;
     const captions = w?.buttons ? 3 * (windows ? 28 : 22) + 2 * 8 + 16 : 0;
@@ -400,8 +401,8 @@ export default class TabsCustom extends View {
 
     const showLoad = Boolean(space?.machine && this.loadMachine === space.machine && this.loadInfo && tabRoom >= 420);
     const loadWidth = showLoad ? 94 : 0;
-    const panelWidths = (enabled.includes("files") ? 64 : 0) + (enabled.includes("changes") ? 86 : 0) + 64 + loadWidth;
-    const iconWidths = 3 * 32;
+    const panelWidths = (enabled.includes("files") ? 64 : 0) + (enabled.includes("changes") ? 86 : 0) + 64 + 74 + loadWidth;
+    const iconWidths = 4 * 32;
     const panelLabels = tabRoom >= 110 + panelWidths;
     const panelIcons = panelLabels || tabRoom >= 110 + iconWidths;
     const tabWidth = tabRoom - (panelLabels ? panelWidths : panelIcons ? iconWidths : 0);
@@ -534,6 +535,7 @@ export default class TabsCustom extends View {
         .when(panelIcons && enabled.includes("files"), el => el.child(panelButton("files", "Files", "mods/files/file.svg")))
         .when(panelIcons && enabled.includes("changes"), el => el.child(panelButton("changes", "Changes", "mods/changes/changes.svg")))
         .when(panelIcons && enabled.includes("jobs"), el => el.child(panelButton("jobs", "Jobs", "mods/jobs-remote/jobs.svg")))
+        .when(panelIcons && enabled.includes("traffic"), el => el.child(panelButton("traffic", "Traffic", "mods/traffic-remote/traffic.svg")))
         .when(w?.buttons, el => el.child(h_flex().ml(compact ? 0 : 16).gap(compact ? 4 : 8).flex_none()
           .child(button("minimize", windowIcon("min"), "Minimize", () => run("window.minimize"), !windows, captionSize))
           .child(button("maximize", windowIcon(w.maximized ? "restore" : "max"), w.maximized ? "Restore" : "Maximize", () => run("window.maximize"), !windows, captionSize))

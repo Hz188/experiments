@@ -10,6 +10,7 @@ Sanitized backup of custom macOS terminal & remote development workflow configur
   - `mods/files-remote/`: Submodule-aware remote file tree, inline image preview (cached outside `mods/` to avoid hot-reload), `@` path insertion into focused terminal/agent, and pointer-anchored `>_` popup menu to open terminal in right/down split or new tab.
   - `mods/changes-remote/`: Recursive submodule & nested-repo git diff viewer with collapsible compact folder tree view, commit history selector, and All-Dirty multi-repo summary.
   - `mods/jobs-remote/`: GPU queue (`aq`) sidebar with Job ID / Date / Flat grouping, booking & timeline display, live GPU telemetry (`util`, `mem`, `power`), `--borrow` submit, and `@` / `Files` / IDE log actions.
+  - `mods/traffic-remote/`: On-demand remote AGY CLI daily proxy traffic panel combining exact `mihomo` `/proc/<pid>/io` logs with historical transcript token estimates, 7d/14d daily bars, and per-day top session breakdown.
   - `mods/sheet-tabs-custom/`: Custom tab bar with low-frequency remote host load pill, automatic agent session title sync, `Jobs` panel toggle, and tab-close confirmation hook.
   - `mods/sheet-pane-space/`: Pane header showing `[machine · Space]` badge, agent session title, live working duration, and last-level directory name for unnamed shell panes.
   - `mods/confirm-close-tab/`: Confirmation dialog for `Cmd+W` and tab close button.

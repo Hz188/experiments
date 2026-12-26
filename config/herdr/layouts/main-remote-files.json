@@ -386,6 +386,16 @@
                               "bare": true
                             }
                           }
+                        },
+                        {
+                          "id": "traffic",
+                          "type": "block",
+                          "content": {
+                            "mod": "traffic-remote",
+                            "props": {
+                              "bare": true
+                            }
+                          }
                         }
                       ],
                       "active": "files"
