@@ -393,7 +393,8 @@ for i in range(days_back - 1, -1, -1):
     ct = d["cache_tok"] if d else 0
     ot = d["out_tok"] if d else 0
     est_b = int(pt * 8 + ot * 4)
-    disp_b = ex_b if ex_b > 0 else est_b
+    use_exact = ex_b > 0 and day > "2026-12-26"
+    disp_b = ex_b if use_exact else est_b
     top_list = []
     for cid, sm in day_top_raw.get(day, []):
         top_list.append({
@@ -408,7 +409,7 @@ for i in range(days_back - 1, -1, -1):
         "exact_bytes": ex_b,
         "est_bytes": est_b,
         "bytes": disp_b,
-        "exact": ex_b > 0,
+        "exact": use_exact,
         "calls": calls,
         "sessions": sess_cnt,
         "prompt_tok": pt,
@@ -728,26 +729,28 @@ export default class TrafficRemote extends View {
       .when(!groups.length && this.agyUsageLoading, el => el.child(
         div().py(6).text_size(10.5).text_color(t.dim).child("正在读取 agy usage …")
       ))
-      .children(groups.map((g, gi) =>
-        v_flex().id(`agy-grp-${gi}`).p(7).gap(5).rounded(6).bg(t.background)
-          .child(div().text_size(11).font_medium().text_color(t.foreground).child(shortGroupName(g.name)))
-          .children((g.buckets ?? []).map((b, bi) => {
-            const frac = Math.max(0, Math.min(1, Number(b.remaining ?? 1)));
-            const pct = frac * 100;
-            const col = remColor(frac);
-            return v_flex().id(`agy-b-${gi}-${bi}`).gap(3)
-              .child(
-                h_flex().items_center().gap(6).text_size(10.5)
-                  .child(div().text_color(t.muted).child(winLabel(b.window)))
-                  .child(div().flex_1())
-                  .child(div().text_color(t.dim).child(fmtCountdown(b.reset_time)))
-                  .child(div().w(44).flex().justify_end().font_semibold().text_color(col).child(`${pct.toFixed(1)}%`))
-              )
-              .child(
-                div().w_full().h(5).rounded(3).bg(t.raised)
-                  .child(div().h_full().rounded(3).bg(col).w(`${Math.max(2, Math.round(pct))}%`))
-              );
-          }))
+      .when(groups.length > 0, el => el.child(
+        h_flex().gap(6).items_stretch()
+          .children(groups.map((g, gi) =>
+            v_flex().id(`agy-grp-${gi}`).flex_1().min_w(0).p(7).gap(5).rounded(6).bg(t.background)
+              .child(div().text_size(10.5).font_medium().text_color(t.foreground).truncate().child(shortGroupName(g.name)))
+              .children((g.buckets ?? []).map((b, bi) => {
+                const frac = Math.max(0, Math.min(1, Number(b.remaining ?? 1)));
+                const pct = frac * 100;
+                const col = remColor(frac);
+                return v_flex().id(`agy-b-${gi}-${bi}`).gap(3)
+                  .child(
+                    h_flex().items_center().gap(4).text_size(10)
+                      .child(div().text_color(t.muted).flex_none().child(winLabel(b.window)))
+                      .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(fmtCountdown(b.reset_time)))
+                      .child(div().flex_none().font_semibold().text_color(col).child(`${pct.toFixed(0)}%`))
+                  )
+                  .child(
+                    div().w_full().h(4).rounded(2).bg(t.raised)
+                      .child(div().h_full().rounded(2).bg(col).w(`${Math.max(2, Math.round(pct))}%`))
+                  );
+              }))
+          ))
       ));
   }
 
@@ -801,10 +804,10 @@ export default class TrafficRemote extends View {
     };
 
     const kpiCard = (id, title, value, sub, accentCol = t.foreground) =>
-      v_flex().id(id).flex_1().min_w(0).p(8).rounded(7).bg(t.raised).border(1).border_color(t.border).gap(2)
-        .child(div().text_size(10).text_color(t.muted).child(title))
-        .child(div().text_size(14.5).font_semibold().text_color(accentCol).child(value))
-        .child(div().text_size(10).text_color(t.dim).truncate().child(sub));
+      v_flex().id(id).flex_1().min_w(0).px(7).py(6).rounded(7).bg(t.raised).border(1).border_color(t.border).gap(1)
+        .child(div().text_size(9.5).text_color(t.muted).truncate().child(title))
+        .child(div().text_size(this.isDialog ? 14.5 : 13).font_semibold().text_color(accentCol).truncate().child(value))
+        .child(div().text_size(9.5).text_color(t.dim).truncate().child(sub));
 
     const quotaCard = this.renderQuotaCard(t);
     const agyUsageCard = this.renderAgyUsageCard(t);
@@ -867,25 +870,13 @@ export default class TrafficRemote extends View {
           .when(this.loading && !this.data, el => el.child(
             div().py(32).flex().justify_center().text_size(12).text_color(t.muted).child("正在加载流量看板…")
           ))
-          // KPI Cards (4-in-a-row in dialog, 2x2 in sidebar)
+          // 1x4 KPI Cards
           .when(Boolean(this.data), el => el.child(
-            this.isDialog
-              ? h_flex().gap(8)
-                  .child(kpiCard("kpi-today", todayEntry.exact ? "今日流量 · 实测" : "今日流量 · 估算", fmtBytes(todayEntry.bytes), `${todayEntry.calls} 请求 · ${todayEntry.sessions} 会话`))
-                  .child(kpiCard("kpi-total", `近 ${this.daysRange} 天流量`, fmtBytes(totalBytes), `日均 ${fmtBytes(totalBytes / Math.max(1, days.length))}`))
-                  .child(kpiCard("kpi-calls", "LLM 请求数", totalCalls.toLocaleString(), `Prompt ${fmtTokens(totalPrompt)}`))
-                  .child(kpiCard("kpi-cache", "缓存命中率", cacheRate, `命中 ${fmtTokens(totalCache)}`, t.ansi2))
-              : v_flex().gap(6)
-                  .child(
-                    h_flex().gap(6)
-                      .child(kpiCard("kpi-today", todayEntry.exact ? "今日流量 · 实测" : "今日流量 · 估算", fmtBytes(todayEntry.bytes), `${todayEntry.calls} 请求 · ${todayEntry.sessions} 会话`))
-                      .child(kpiCard("kpi-total", `近 ${this.daysRange} 天流量`, fmtBytes(totalBytes), `日均 ${fmtBytes(totalBytes / Math.max(1, days.length))}`))
-                  )
-                  .child(
-                    h_flex().gap(6)
-                      .child(kpiCard("kpi-calls", "LLM 请求数", totalCalls.toLocaleString(), `Prompt ${fmtTokens(totalPrompt)}`))
-                      .child(kpiCard("kpi-cache", "缓存命中率", cacheRate, `命中 ${fmtTokens(totalCache)}`, t.ansi2))
-                  )
+            h_flex().gap(6)
+              .child(kpiCard("kpi-today", todayEntry.exact ? "今日 · 实测" : "今日 · 估算", fmtBytes(todayEntry.bytes, !this.isDialog), `${todayEntry.calls} req · ${todayEntry.sessions} 会话`))
+              .child(kpiCard("kpi-total", `近${this.daysRange}天流量`, fmtBytes(totalBytes, !this.isDialog), `日均 ${fmtBytes(totalBytes / Math.max(1, days.length), true)}`))
+              .child(kpiCard("kpi-calls", "LLM 请求", fmtCount(totalCalls, !this.isDialog), `Prompt ${fmtTokens(totalPrompt, true)}`))
+              .child(kpiCard("kpi-cache", "缓存命中", cacheRate, `命中 ${fmtTokens(totalCache, true)}`, t.ansi2))
           ))
           // Vertical Bar Chart Card
           .when(days.length > 0, el => el.child(this.renderChart(days, today, selEntry?.day, t)))
